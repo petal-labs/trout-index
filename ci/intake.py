@@ -947,7 +947,9 @@ def cmd_discover_plan(args: argparse.Namespace) -> None:
     data = canonical_json(plan)
     if len(data) > MAX_PLAN:
         raise Fatal("the plan is larger than its size limit")
-    Path(args.out).write_bytes(data)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
     write_output("plan_sha256", hashlib.sha256(data).hexdigest())
     write_output("count", str(len(candidates)))
     write_output("yank_count", str(len(yanks)))
