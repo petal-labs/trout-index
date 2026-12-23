@@ -6,7 +6,9 @@ Outside the inline blocks these jobs may only: use the allowlisted actions pinne
 full SHA, set `working-directory` to `index` or `trout-src`, and refer to the checked-out
 tree through data paths (`index/feed`, `index/registrations`, `index/toolchain.txt`, and
 the same paths relative to `index`). Running a file from the tree in any way (an
-interpreter with a script argument, `source`, `.`, `./x`, `ci/`, `.github/`) fails.
+interpreter with a script argument, `source`, `.`, `./x`, `ci/`, `.github/`, or any
+command word containing `/`, such as `feed/run.sh`) fails. The only path commands
+allowed are under `$RUNNER_TEMP` (the trout binary built from the pin).
 
 The apply, refresh and Pages jobs must not execute files from the repository (a token
 push can change `ci/` without review), so they carry the guard and the push logic inline.
@@ -106,6 +108,57 @@ def blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
     return found
 
 
+# Words after which the next word is a command.
+COMMAND_SEPARATORS = re.compile(r"(?:;|&&|\|\||\||\$\(|`|\(|(?:^|\s)\{\s|!|\bthen\b|\bdo\b|\belse\b|\bif\b|\bwhile\b|\buntil\b|\bexec\b|\bcommand\b|\benv\b|\btime\b|\bxargs\b)")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+RUNNER_TEMP_PATH = re.compile(r"\"?\$\{?RUNNER_TEMP\}?/")
+
+
+def path_commands(script: list[str]) -> list[str]:
+    """Command words that contain `/` in a run script (after data-path substitution).
+    A line continued from the previous one (trailing backslash) starts no command."""
+    found = []
+    continued = False
+    for raw in script:
+        line = raw.split(" #", 1)[0] if not raw.lstrip().startswith("#") else ""
+        starts = [0] if not continued else []
+        starts += [m.end() for m in COMMAND_SEPARATORS.finditer(line)]
+        for start in starts:
+            words = line[start:].split()
+            while words and ASSIGNMENT.match(words[0]):
+                words = words[1:]
+            if not words:
+                continue
+            word = words[0]
+            if "/" in word and not RUNNER_TEMP_PATH.match(word) and not re.match(r"[\"']?https://", word):
+                found.append(word)
+        continued = line.rstrip().endswith("\\")
+    return found
+
+
+def run_scripts(lines: list[str]) -> list[list[str]]:
+    """The run scripts of a job: `run: <one line>` or the indented block after `run: |`."""
+    scripts = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"(\s*)(?:-\s+)?run:\s*(.*)$", lines[i])
+        if m is None:
+            i += 1
+            continue
+        if m.group(2) not in ("|", "|-", ">", ">-"):
+            scripts.append([m.group(2).strip("'\"")])
+            i += 1
+            continue
+        indent = len(m.group(1))
+        body = []
+        i += 1
+        while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+            body.append(lines[i].strip())
+            i += 1
+        scripts.append(body)
+    return scripts
+
+
 def strip_blocks(lines: list[str]) -> list[str]:
     """`lines` without the inline blocks (which are compared with the tested scripts)."""
     out, inside = [], None
@@ -157,6 +210,9 @@ def main() -> int:
                 for pattern, why in FORBIDDEN:
                     if pattern.search(code):
                         errors.append(f"{workflow} {job}: {why}: {line.strip()}")
+            for script in run_scripts(strip_blocks(lines)):
+                for word in path_commands([DATA_PATH.sub("DATA", line) for line in script]):
+                    errors.append(f"{workflow} {job}: runs a path as a command: {word}")
     for e in errors:
         print(f"error: {e}", file=sys.stderr)
     if errors:

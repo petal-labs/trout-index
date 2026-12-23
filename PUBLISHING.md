@@ -49,8 +49,8 @@ Within about 15 minutes, intake in this repository finds the release. Intake the
   1 MiB each);
 - re-checks the signature, the authorization, and the record against the archive, and
   re-runs fmt, check and verify (no package code runs in this step);
-- re-runs `trout test` on a separate runner (90-minute limit; a timeout counts as an
-  error, not a test failure);
+- re-runs `trout test` on a separate runner (the job has a 120-minute limit, including
+  the build; a timeout counts as an error, not a test failure);
 - in the serialized apply job, reads both results, downloads the files again, checks
   that the record bytes are the ones that passed, applies them with
   `trout registry apply` (which re-checks the signature and authorization), signs the
@@ -102,7 +102,9 @@ A failed download, a timeout, a runner failure or a change that `trout registry 
 refuses is an *error*, not a rejection. Errors are retried in the next run. Intake counts
 them per record asset (its id and update time) in
 `rejections/<name>/<version>.errors.json`; after 3 errors for the same asset it records a
-rejection with stage `errors`. Replacing the release files starts over.
+rejection with stage `errors`. A failed record download counts at most once per UTC
+hour, so a short GitHub outage cannot reject a release. Replacing the release files
+starts over.
 
 To recover, fix the problem and publish a new version. You can also replace the release
 files of the unlisted version with new bytes, which intake retries. A maintainer can
@@ -147,8 +149,11 @@ byte-identical. Other jobs may run `ci/` scripts.
 Pages never deploys inside an intake run. Package code ran in that run's admit-test
 jobs and could reach the run's artifact token, then swap the site artifact (and so the
 unsigned `toolchain.txt`) between upload and deploy. Apply and refresh instead dispatch
-`pages.yml` with the pushed commit; that run executes no package code, guards the commit
-again, and deploys exactly that commit.
+`pages.yml`, which executes no package code. It takes no input: every run fetches `main`,
+guards and pin-checks its current head, and deploys exactly that commit, so nobody can
+deploy an older commit and roll back the pin. Runs share one concurrency group, and a
+run whose commit is no longer the head of `main` (with a different site) steps aside for
+the newer run.
 
 Before apply or refresh uses the key, and before Pages deploys, the inline guard checks
 the history since `GUARD_BASELINE_SHA`, which must be on the first-parent chain of
@@ -184,8 +189,8 @@ These settings live in GitHub, not in this repository:
    merging (allow merge commits and squash merging only).
 2. Environment `index`: secret `TROUT_INDEX_KEY`, variable `GUARD_BASELINE_SHA`, and the
    deployment branch limited to `main`.
-3. Environment `github-pages` with the deployment branch limited to `main`, and Pages set
-   to deploy from GitHub Actions.
+3. Environment `github-pages` with a deployment-branch rule limited to `main`, and Pages
+   set to deploy from GitHub Actions.
 4. Labels `register` and `needs-human`, and an open issue titled **Admission failures**.
 
 ### Toolchain pin

@@ -732,7 +732,10 @@ class ApplyLegs(unittest.TestCase):
         t, s = f"test {self.ID}", "Run the test gate"
         self.assertEqual(self.leg([self.job("success")], t, s), "passed")
         self.assertEqual(self.leg([self.job("failure", "failure")], t, s), "failed")
-        # A step or job timeout (a cancelled step) is an error, never a rejection.
+        # Runner behavior: a job timeout-minutes expiry cancels the running step (the job
+        # ends failed or cancelled), so a job timeout is an error, never a rejection. A
+        # step-level timeout would end the step as failed and reject, which is why the gate
+        # steps have none (checked below).
         self.assertEqual(self.leg([self.job("failure", "cancelled")], t, s), "error")
         self.assertEqual(self.leg([self.job("cancelled", "cancelled")], t, s), "error")
         self.assertEqual(self.leg([self.job("cancelled", "failure")], t, s), "error")
@@ -748,15 +751,26 @@ class ApplyLegs(unittest.TestCase):
         self.assertEqual(self.leg([self.job("success")], f"test pkg@0.1.0 acme/other {SHA}", s), "error")
 
 
+class GateSteps(unittest.TestCase):
+    def test_gate_steps_have_no_step_timeout(self):
+        text = WORKFLOW.read_text()
+        for step in ("Run the static gate", "Run the test gate"):
+            i = text.index(f"- name: {step}")
+            j = text.find("\n      - name:", i + 1)
+            block = text[i : j if j != -1 else len(text)]
+            block = block[: block.find("\n    steps:") if "\n    steps:" in block else len(block)]
+            self.assertNotIn("timeout-minutes", block.split("run: |")[0], step)
+
+
 class Report(unittest.TestCase):
     URL = "https://github.com/petal-labs/trout-index/actions/runs/1"
 
-    def report(self, index: Path, results: list, failures: list = ()) -> str:
+    def report(self, index: Path, results: list, failures: list = (), now: int = NOW) -> str:
         comment = index.parent / "comment.md"
         plan, digest = write_plan(index.parent, {"candidates": [], "failures": list(failures), "yanks": []})
         os.environ["RESULTS"] = json.dumps(results)
         os.environ.pop("GITHUB_OUTPUT", None)
-        args = type("A", (), {"index": str(index), "run_url": self.URL, "comment": str(comment), "now": str(NOW),
+        args = type("A", (), {"index": str(index), "run_url": self.URL, "comment": str(comment), "now": str(now),
                               "plan": plan, "plan_sha256": digest})()
         try:
             with redirect_stdout(io.StringIO()):
@@ -811,15 +825,27 @@ class Report(unittest.TestCase):
                    "record_asset": "RA_d@" + UPDATED}
         with tempfile.TemporaryDirectory() as d:
             index = make_index(Path(d) / "index")
-            for _ in range(intake.MAX_ERRORS - 1):
-                self.assertEqual(self.report(index, [], [failure]), "")
-            body = self.report(index, [], [failure])
+            # A 45-minute outage spans at most two UTC hours: never three errors.
+            for minute in range(0, 50, 5):
+                self.assertEqual(self.report(index, [], [failure], now=NOW + 30 * 60 + minute * 60), "")
+            doc = json.loads((index / "rejections/dl/1.0.0.errors.json").read_text())
+            self.assertEqual(doc["errors"], 2)
+            self.assertFalse((index / "rejections/dl/1.0.0.json").exists())
+            # Failures in a third distinct hour reject it.
+            body = self.report(index, [], [failure], now=NOW + 3 * 3600)
             doc = json.loads((index / "rejections/dl/1.0.0.json").read_text())
             self.assertEqual((doc["stage"], doc["record_sha256"], doc["record_asset"]),
                              ("errors", None, failure["record_asset"]))
             self.assertIn("not downloadable", body)
             # Discover now skips it without a download.
             self.assertTrue(intake.already_rejected(index, "dl", "1.0.0", asset=failure["record_asset"]))
+
+    def test_other_errors_are_not_rate_limited_by_hour(self):
+        with tempfile.TemporaryDirectory() as d:
+            index = make_index(Path(d) / "index")
+            for _ in range(intake.MAX_ERRORS):
+                self.report(index, [Report.result("tmp", "error")])
+            self.assertTrue((index / "rejections/tmp/1.0.0.json").exists())
 
     def test_yank_errors_stop_after_three(self):
         def yanks(outcome, key=SHA):

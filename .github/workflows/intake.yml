@@ -124,9 +124,9 @@ jobs:
             --dest "$RUNNER_TEMP/candidate"
 
       # Must stay the last step and keep this name: apply reads its conclusion to tell a
-      # static admission failure from an infrastructure failure.
+      # static admission failure from an infrastructure failure. No step-level timeout
+      # (see the test gate): the job timeout cancels the step, which counts as an error.
       - name: Run the static gate
-        timeout-minutes: 90
         env:
           TAG: ${{ matrix.tag }}
           NAME: ${{ matrix.name }}
@@ -184,10 +184,11 @@ jobs:
             --dest "$RUNNER_TEMP/candidate"
 
       # Package code runs from here on. Must stay the last step and keep this name: apply
-      # reads its conclusion. A failure is a test rejection; a timeout (cancelled) is an
+      # reads its conclusion. A failure is a test rejection. No step-level timeout: the
+      # runner reports an expired step timeout as a failed step, which would reject. The
+      # job's timeout-minutes cancels the running step instead, and a cancelled step is an
       # error, retried and rejected only after 3 errors.
       - name: Run the test gate
-        timeout-minutes: 90
         env:
           TAG: ${{ matrix.tag }}
           NAME: ${{ matrix.name }}
@@ -479,8 +480,9 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
             > "$work/jobs.raw"
           jq -s '[.[].jobs[]]' "$work/jobs.raw" > "$work/jobs.json"
-          # passed | failed (the named final step failed) | error (anything else, including a
-          # cancelled step: timeouts are errors, never immediate rejections)
+          # passed | failed (the named final step failed) | error (anything else). Assumes the
+          # gate steps have no step-level timeout: a job timeout ends the running step as
+          # cancelled, so timeouts are errors, never immediate rejections.
           leg() {
             jq -r --arg n "$1" --arg s "$2" '
               [.[] | select(.name == $n)] as $m
@@ -739,8 +741,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.apply.outputs.sha }}
         run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid commit"; exit 1; }
-          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f "sha=$SHA"
+          # pages.yml deploys the head of main, which is this commit or a newer one.
+          echo "pushed $SHA; requesting a Pages deploy of main"
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   report:
     name: Report

@@ -1,8 +1,11 @@
 # Deploys feed/ (plus toolchain.txt) to GitHub Pages.
 #
 # Runs on human pushes to main that touch the feed or the toolchain pin, and on
-# workflow_dispatch with a commit sha: intake.yml and refresh.yml dispatch it after they
-# push (pushes made with GITHUB_TOKEN do not trigger workflows, dispatches do). It is
+# workflow_dispatch: intake.yml and refresh.yml dispatch it after they push (pushes made
+# with GITHUB_TOKEN do not trigger workflows, dispatches do). It always deploys the
+# current head of main, never a commit chosen by the trigger: an older approved commit
+# would roll back the unsigned toolchain.txt pin. One concurrency group serializes runs,
+# and a run whose commit is no longer main's head when it deploys steps aside. It is
 # never called inside an intake run: package code ran there and could reach that run's
 # artifact token, so it could swap the site artifact between upload and deploy. A
 # dispatched run executes no package code. Both jobs run no code from the checked-out
@@ -18,13 +21,14 @@ on:
       - 'feed/**'
       - toolchain.txt
   workflow_dispatch:
-    inputs:
-      sha:
-        description: Commit on main to deploy (full SHA). Empty deploys the head of main.
-        type: string
-        required: false
 
 permissions: {}
+
+# Guard and deploy of one run hold the group together; a newer run waits (pending runs
+# beyond one are replaced by the newest, which deploys main's head anyway).
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -44,37 +48,24 @@ jobs:
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
     steps:
-      - name: Choose the commit
-        id: ref
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          EVENT_SHA: ${{ github.sha }}
-        run: |
-          ref=${INPUT_SHA:-$EVENT_SHA}
-          if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::the commit to deploy must be a full SHA"
-            exit 1
-          fi
-          echo "sha=$ref" >> "$GITHUB_OUTPUT"
-
       - name: Check out trout-index
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.ref.outputs.sha }}
+          ref: main
           path: index
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check that the commit is on main
+      - name: Take the head of main
+        id: ref
         working-directory: index
-        env:
-          SHA: ${{ steps.ref.outputs.sha }}
         run: |
           git fetch --quiet --no-tags origin main
-          if ! git merge-base --is-ancestor "$SHA" FETCH_HEAD; then
-            echo "::error::$SHA is not on main"
-            exit 1
-          fi
+          sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve main"; exit 1; }
+          git checkout --quiet --detach "$sha"
+          echo "deploying main at $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Guard
         working-directory: index
@@ -263,9 +254,6 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -275,9 +263,27 @@ jobs:
         with:
           ref: ${{ needs.guard.outputs.sha }}
           path: index
+          fetch-depth: 0
           persist-credentials: false
 
+      # If main moved since the guard and the site would change, a newer run deploys it.
+      - name: Check that main has not moved
+        id: fresh
+        working-directory: index
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: |
+          git fetch --quiet --no-tags origin main
+          head=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          if [[ "$head" != "$SHA" ]] && ! git diff --quiet "$SHA" "$head" -- feed toolchain.txt; then
+            echo "main moved to $head and the site differs; the newer run deploys it"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Assemble the site
+        if: steps.fresh.outputs.deploy == 'true'
         working-directory: index
         env:
           SHA: ${{ needs.guard.outputs.sha }}
@@ -301,12 +307,14 @@ jobs:
 
       # This run executed no package code, so no other job holds this run's artifact token.
       - name: Upload the site
+        if: steps.fresh.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-${{ needs.guard.outputs.sha }}
           path: ${{ runner.temp }}/site
 
       - name: Deploy
+        if: steps.fresh.outputs.deploy == 'true'
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:

@@ -1033,13 +1033,21 @@ def validate_results(results: object) -> list[dict]:
     return results
 
 
-def count_error(path: Path, key: str) -> int:
-    """Adds one error for `key` in `path` (resetting when the key changed); the new count."""
+def count_error(path: Path, key: str, download_hour: str | None = None) -> int:
+    """Adds one error for `key` in `path` (resetting when the key changed); the new count.
+    A record download failure passes its UTC hour and counts at most once per hour, so a
+    GitHub outage of under an hour cannot use up the 3 errors."""
     doc = read_doc(path)
-    count = doc["errors"] + 1 if doc.get("key") == key and isinstance(doc.get("errors"), int) else 1
+    same = doc.get("key") == key and isinstance(doc.get("errors"), int)
+    if same and download_hour is not None and doc.get("download_hour") == download_hour:
+        return doc["errors"]
+    out = {"key": key, "errors": doc["errors"] + 1 if same else 1}
+    hour = download_hour if download_hour is not None else (doc.get("download_hour") if same else None)
+    if isinstance(hour, str):
+        out["download_hour"] = hour
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(canonical_json({"key": key, "errors": count}))
-    return count
+    path.write_bytes(canonical_json(out))
+    return out["errors"]
 
 
 def cmd_report(args: argparse.Namespace) -> None:
@@ -1053,17 +1061,20 @@ def cmd_report(args: argparse.Namespace) -> None:
     except ValueError:
         raise Fatal("RESULTS is not valid JSON") from None
     when = format_time(now_epoch(args.now))
+    hour = when[:13]  # YYYY-MM-DDTHH
 
     # Releases: admission results, plus record downloads that failed in discover.
     releases = [r for r in results if r["kind"] == "release"]
-    releases += [{**f, "kind": "release", "record_sha256": None, "outcome": "error"} for f in plan["failures"]]
+    releases += [{**f, "kind": "release", "record_sha256": None, "outcome": "error", "download": True}
+                 for f in plan["failures"]]
     lines = []
     for r in releases:
         errors_file = errors_path(index, r["name"], r["version"])
         if r["outcome"] == "listed":
             errors_file.unlink(missing_ok=True)
             continue
-        if r["outcome"] == "error" and count_error(errors_file, r["record_asset"]) < MAX_ERRORS:
+        hour_key = hour if r.get("download") else None
+        if r["outcome"] == "error" and count_error(errors_file, r["record_asset"], hour_key) < MAX_ERRORS:
             continue
         stage = STAGES[r["outcome"]]
         errors_file.unlink(missing_ok=True)
