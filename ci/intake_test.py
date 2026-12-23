@@ -663,7 +663,7 @@ class Plan(unittest.TestCase):
                 yanks[n] = {"versions": versions(**{f"v1_0_{i}": None for i in range(25)}),
                             "owner_state": "present", "owner_file": str(f), "operator_file": None, "blocked": None}
             (state / "state.json").write_bytes(intake.canonical_json({"candidates": cands, "failures": failures, "yanks": yanks}))
-            plan = d / "plan.json"
+            plan = d / "plan" / "plan.json"  # the workflow's directory does not exist yet
             out_file = d / "out.txt"
             os.environ["GITHUB_OUTPUT"] = str(out_file)
             args = type("A", (), {"state": str(state), "out": str(plan), "trout": trout})()
