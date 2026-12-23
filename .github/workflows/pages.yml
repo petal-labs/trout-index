@@ -25,9 +25,11 @@ on:
 permissions: {}
 
 # Guard and deploy of one run hold the group together; a newer run waits (pending runs
-# beyond one are replaced by the newest, which deploys main's head anyway).
+# beyond one are replaced by the newest, which deploys main's head anyway). The group
+# includes the ref, so a run dispatched on another ref (which deploys nothing) can never
+# replace a pending run for main.
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -248,6 +250,7 @@ jobs:
   deploy:
     name: Deploy
     needs: guard
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -273,14 +276,27 @@ jobs:
         env:
           SHA: ${{ needs.guard.outputs.sha }}
         run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the guard reported no commit"; exit 1; }
           git fetch --quiet --no-tags origin main
           head=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-          if [[ "$head" != "$SHA" ]] && ! git diff --quiet "$SHA" "$head" -- feed toolchain.txt; then
-            echo "main moved to $head and the site differs; the newer run deploys it"
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve main"; exit 1; }
+          # git diff --quiet: 0 = same site, 1 = the site differs, anything else is an error
+          # (never read as "main moved").
+          diff_status=0
+          if [[ "$head" != "$SHA" ]]; then
+            git diff --quiet "$SHA" "$head" -- feed toolchain.txt || diff_status=$?
           fi
+          case "$diff_status" in
+            0) echo "deploy=true" >> "$GITHUB_OUTPUT" ;;
+            1)
+              echo "main moved to $head and the site differs; the newer run deploys it"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::git diff failed with status $diff_status"
+              exit 1
+              ;;
+          esac
 
       - name: Assemble the site
         if: steps.fresh.outputs.deploy == 'true'

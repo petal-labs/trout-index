@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -620,7 +621,12 @@ class Batching(unittest.TestCase):
                 intake.http_get("https://github.com/a/b/releases/download/v1.0.0/x", 10)
 
 
-GOOD = {"id": f"pkg@0.1.0 acme/pkg {SHA}", "name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
+def short(cid: str) -> str:
+    return hashlib.sha256(cid.encode()).hexdigest()[:16]
+
+
+GOOD = {"id": f"pkg@0.1.0 acme/pkg {SHA}", "short_id": short(f"pkg@0.1.0 acme/pkg {SHA}"),
+        "name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
         "repository": "acme/pkg", "record_sha256": SHA, "record_asset": "RA_x@" + UPDATED}
 
 
@@ -666,7 +672,10 @@ class Plan(unittest.TestCase):
             self.assertEqual(outputs["count"], "1")
             self.assertEqual(outputs["yank_count"], "50")
             self.assertEqual(outputs["failure_count"], "1")
-            self.assertEqual(json.loads(outputs["matrix"])["include"][0]["id"], cands[0]["id"])
+            leg = json.loads(outputs["matrix"])["include"][0]
+            self.assertEqual(leg["id"], cands[0]["id"])
+            self.assertEqual(leg["short_id"], short(cands[0]["id"]))
+            self.assertEqual(len(leg["short_id"]), 16)
             intake.read_plan(str(plan), outputs["plan_sha256"])
             with self.assertRaises(intake.Fatal):
                 intake.read_plan(str(plan), "0" * 64)
@@ -674,7 +683,8 @@ class Plan(unittest.TestCase):
     def test_validate_plan_rejects_tampering(self):
         intake.validate_plan({"candidates": [GOOD], "failures": [], "yanks": []})
         for change in [{"tag": "v0.2.0"}, {"id": f"pkg@0.1.0 acme/other {SHA}"}, {"repository": "a/b c"},
-                       {"name": "A"}, {"record_sha256": "z" * 64}, {"extra": 1}, {"record_asset": "x"}]:
+                       {"name": "A"}, {"record_sha256": "z" * 64}, {"extra": 1}, {"record_asset": "x"},
+                       {"short_id": "0" * 16}, {"short_id": short(GOOD["id"]).upper()}]:
             with self.assertRaises(intake.Fatal):
                 intake.validate_plan({"candidates": [{**GOOD, **change}], "failures": [], "yanks": []})
         with self.assertRaises(intake.Fatal):
@@ -689,6 +699,49 @@ class Plan(unittest.TestCase):
                 intake.validate_plan({"candidates": [], "failures": [], "yanks": [y]})
         with self.assertRaises(intake.Fatal):
             intake.validate_plan({"candidates": [], "failures": [{**GOOD}], "yanks": []})
+
+    def test_short_id_collisions_drop_the_later_candidate(self):
+        other_id = f"pkg2@0.1.0 acme/pkg2 {SHA}"
+        other = {**GOOD, "id": other_id, "short_id": short(other_id), "name": "pkg2",
+                 "repository": "acme/pkg2"}
+        # Distinct short ids pass; a shared one is refused by validation...
+        intake.validate_plan({"candidates": [GOOD, other], "failures": [], "yanks": []})
+        with self.assertRaises(intake.Fatal):
+            intake.validate_plan({"candidates": [GOOD, {**other, "short_id": GOOD["short_id"]}],
+                                  "failures": [], "yanks": []})
+        # ...so discover-plan drops the later colliding candidate instead of failing the run.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            state = d / "state"
+            state.mkdir()
+            cands = [{**GOOD, "created_at": UPDATED}, {**other, "created_at": UPDATED}]
+            (state / "state.json").write_bytes(intake.canonical_json({"candidates": cands, "failures": [], "yanks": {}}))
+            out_file = d / "out.txt"
+            os.environ["GITHUB_OUTPUT"] = str(out_file)
+            args = type("A", (), {"state": str(state), "out": str(d / "plan.json"), "trout": None})()
+            real = intake.short_id
+            try:
+                intake.short_id = lambda cid: "0" * 16
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                    intake.cmd_discover_plan(args)
+            finally:
+                intake.short_id = real
+                del os.environ["GITHUB_OUTPUT"]
+            doc = json.loads((d / "plan.json").read_text())
+            self.assertEqual([c["name"] for c in doc["candidates"]], ["pkg"])
+            self.assertIn("short id", err.getvalue())
+
+    def test_short_id_matches_the_apply_job(self):
+        """apply recomputes the short id with `sha256sum | cut -c 1-16`."""
+        text = WORKFLOW.read_text()
+        self.assertIn("""printf '%s' "$id" | sha256sum | cut -c 1-16""", text)
+        if shutil.which("sha256sum"):
+            out = subprocess.run(["bash", "-c", """printf '%s' "$1" | sha256sum | cut -c 1-16""", "_", GOOD["id"]],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out, intake.short_id(GOOD["id"]))
+        self.assertIn("name: static ${{ matrix.short_id }}", text)
+        self.assertIn("name: test ${{ matrix.short_id }}", text)
+        self.assertNotIn("${{ matrix.id }}", text)
 
     def test_fetch_checks_the_record_digest(self):
         with tempfile.TemporaryDirectory() as d:
@@ -713,7 +766,7 @@ def workflow_jq(start: str, end: str) -> str:
 class ApplyLegs(unittest.TestCase):
     """Runs the jq program of the apply job in intake.yml."""
 
-    ID = f"pkg@0.1.0 acme/pkg {SHA}"
+    ID = short(f"pkg@0.1.0 acme/pkg {SHA}")
 
     def leg(self, jobs: list, name: str, step: str) -> str:
         program = workflow_jq("""jq -r --arg n "$1" --arg s "$2" '""", "' \"$work/jobs.json\"")
@@ -721,12 +774,28 @@ class ApplyLegs(unittest.TestCase):
                              input=json.dumps(jobs), capture_output=True, text=True, check=True)
         return out.stdout.strip()
 
-    def job(self, conclusion, step_conclusion=None, kind="test", status="completed"):
+    def job(self, conclusion, step_conclusion=None, kind="test", status="completed", undecided=None):
         step = "Run the test gate" if kind == "test" else "Run the static gate"
         steps = [{"name": "Download the release", "conclusion": "success"}]
         if step_conclusion:
             steps.append({"name": step, "conclusion": step_conclusion})
+        if undecided:
+            steps.append({"name": "Admission undecided", "conclusion": undecided})
         return {"name": f"{kind} {self.ID}", "status": status, "conclusion": conclusion, "steps": steps}
+
+    def test_undecided_admission_is_an_error(self):
+        """`trout registry admit` exit 3: the gate step succeeds and "Admission undecided"
+        fails the job, which is an error (3-strike), never a rejection."""
+        for kind, step in (("test", "Run the test gate"), ("static", "Run the static gate")):
+            name = f"{kind} {self.ID}"
+            self.assertEqual(self.leg([self.job("failure", "success", kind=kind, undecided="failure")], name, step),
+                             "error")
+            # Even if the gate step were also marked failed, an undecided admission is an error.
+            self.assertEqual(self.leg([self.job("failure", "failure", kind=kind, undecided="failure")], name, step),
+                             "error")
+            # A skipped undecided step leaves a plain gate failure a rejection.
+            self.assertEqual(self.leg([self.job("failure", "failure", kind=kind, undecided="skipped")], name, step),
+                             "failed")
 
     def test_outcomes(self):
         t, s = f"test {self.ID}", "Run the test gate"
@@ -748,10 +817,56 @@ class ApplyLegs(unittest.TestCase):
         self.assertEqual(self.leg([self.job("failure", "cancelled", kind="static")],
                                   f"static {self.ID}", "Run the static gate"), "error")
         # The same name and version from another repository or other bytes is another leg.
-        self.assertEqual(self.leg([self.job("success")], f"test pkg@0.1.0 acme/other {SHA}", s), "error")
+        self.assertEqual(self.leg([self.job("success")], f"test {short(f'pkg@0.1.0 acme/other {SHA}')}", s),
+                         "error")
+
+
+def gate_script(step: str) -> str:
+    """The `run:` script of a gate step in intake.yml, with the indentation removed."""
+    text = WORKFLOW.read_text()
+    i = text.index(f"- name: {step}")
+    j = text.index("        run: |\n", i) + len("        run: |\n")
+    lines = []
+    for line in text[j:].split("\n"):
+        if line.strip() and not line.startswith("          "):
+            break
+        lines.append(line[10:])
+    return "\n".join(lines)
 
 
 class GateSteps(unittest.TestCase):
+    def test_admit_exit_codes(self):
+        """0 passes, 1 fails the gate step (a rejection), anything else (3: could not
+        decide, or a crash) passes the gate step and marks the leg undecided."""
+        text = WORKFLOW.read_text()
+        for step in ("Run the static gate", "Run the test gate"):
+            script = gate_script(step)
+            for status, exit_code, undecided in ((0, 0, ""), (1, 1, ""), (3, 0, "3"), (139, 0, "139")):
+                with tempfile.TemporaryDirectory() as d:
+                    d = Path(d)
+                    (d / "bin").mkdir()
+                    stub = d / "bin" / "trout"
+                    stub.write_text(f"#!/bin/sh\necho verdict\nexit {status}\n")
+                    stub.chmod(0o755)
+                    out = d / "output"
+                    out.write_text("")
+                    env = {**os.environ, "PATH": f"{d / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(d),
+                           "GITHUB_OUTPUT": str(out), "TAG": "v0.1.0", "NAME": "pkg", "VERSION": "0.1.0"}
+                    run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env,
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode, exit_code, (step, status, run.stdout, run.stderr))
+                    outputs = dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l)
+                    self.assertEqual(outputs.get("undecided", ""), undecided, (step, status))
+            # The undecided step follows the gate step and runs only when it set the output.
+            i = text.index(f"- name: {step}")
+            k = text.index("- name: Admission undecided", i)
+            end = re.search(r"\n\n  \S", text[k:])
+            block = text[i : k + end.start()] if end else text[i:]
+            self.assertNotIn("\n      - name:", block.split("- name: Admission undecided")[1])
+            self.assertIn("id: gate", block)
+            self.assertIn("if: steps.gate.outputs.undecided != ''", block)
+            self.assertIn("exit 1", block.split("- name: Admission undecided")[1])
+
     def test_gate_steps_have_no_step_timeout(self):
         text = WORKFLOW.read_text()
         for step in ("Run the static gate", "Run the test gate"):
@@ -760,6 +875,49 @@ class GateSteps(unittest.TestCase):
             block = text[i : j if j != -1 else len(text)]
             block = block[: block.find("\n    steps:") if "\n    steps:" in block else len(block)]
             self.assertNotIn("timeout-minutes", block.split("run: |")[0], step)
+
+
+PAGES = WORKFLOW.with_name("pages.yml")
+
+
+class Pages(unittest.TestCase):
+    def test_concurrency_is_per_ref_and_deploy_is_main_only(self):
+        text = PAGES.read_text()
+        self.assertIn("  group: pages-${{ github.ref }}\n", text)
+        deploy = text[text.index("\n  deploy:\n"):]
+        self.assertIn("    if: github.ref == 'refs/heads/main'\n", deploy.split("    steps:")[0])
+
+    def test_git_diff_errors_fail_the_freshness_check(self):
+        text = PAGES.read_text()
+        i = text.index("- name: Check that main has not moved")
+        j = text.index("        run: |\n", i) + len("        run: |\n")
+        lines = []
+        for line in text[j:].split("\n"):
+            if line.strip() and not line.startswith("          "):
+                break
+            lines.append(line[10:])
+        script = "\n".join(lines)
+        sha, head = "a" * 40, "b" * 40
+        for moved, diff_status, exit_code, deploy in ((False, 0, 0, "true"), (True, 0, 0, "true"),
+                                                      (True, 1, 0, "false"), (True, 128, 1, None)):
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                (d / "bin").mkdir()
+                git = d / "bin" / "git"
+                git.write_text(
+                    "#!/bin/sh\n"
+                    f'case "$1" in fetch) exit 0;; rev-parse) echo {head if moved else sha};;'
+                    f" diff) exit {diff_status};; *) exit 9;; esac\n")
+                git.chmod(0o755)
+                out = d / "output"
+                out.write_text("")
+                env = {**os.environ, "PATH": f"{d / 'bin'}:{os.environ['PATH']}", "SHA": sha,
+                       "GITHUB_OUTPUT": str(out)}
+                run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, exit_code, (moved, diff_status, run.stdout, run.stderr))
+                outputs = dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l)
+                self.assertEqual(outputs.get("deploy"), deploy, (moved, diff_status))
 
 
 class Report(unittest.TestCase):

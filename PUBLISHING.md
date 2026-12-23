@@ -4,6 +4,16 @@ Publishing needs no tokens and no approval. You claim a name once, then every pu
 `v<version>` tag publishes a release. Your repository's own workflow signs each release
 with Sigstore. The registry checks it again and lists it.
 
+> **Register the name before you push the first tag.** Your claim authorizes only
+> releases signed at or after its `registered_at` time. A release signed before the claim
+> exists is rejected, and the rejection is permanent for that record: re-running the
+> workflow produces the same record bytes, which intake skips. If this happened, delete
+> the GitHub release and the tag, and publish a new version after the claim is
+> registered.
+
+The package must be at the root of its repository: `trout publish --init-workflow`,
+`--yank` and `--unyank` refuse a package in a subdirectory or a workspace member.
+
 ## Register a name
 
 1. Open a **[Register a package](https://github.com/petal-labs/trout-index/issues/new?template=register.yml)** issue. Give the
@@ -31,11 +41,13 @@ entries, and the name becomes free again.
 ## Publish a release
 
 1. In the package repository, run `trout publish --init-workflow` and commit the workflow
-   it writes. Keep the file at the registered path. Moving or renaming it changes the
-   signing identity.
+   it writes. The workflow path you register must match the file's path; the default is
+   `.github/workflows/publish.yml`. Moving or renaming the file changes the signing
+   identity.
 2. Check what will ship: `trout publish --dry-run`. It lists the files, dependencies,
    capabilities, digests, and gate results.
-3. Set `[package] version` in `trout.toml`, commit, and push the tag `v<version>`.
+3. Make sure the name is registered (see above). Then set `[package] version` in
+   `trout.toml`, commit, and push the tag `v<version>`.
 
 The package workflow runs the gates (fmt, check, verify, test), signs the release record,
 and attaches three files to the GitHub Release `v<version>`:
@@ -98,18 +110,27 @@ When a release fails admission, intake:
 - records `rejections/<name>/<version>.json` with the record digest and the stage
   (`static`, `test` or `errors`), so the same bytes are not retried.
 
-A failed download, a timeout, a runner failure or a change that `trout registry apply`
-refuses is an *error*, not a rejection. Errors are retried in the next run. Intake counts
+A failed download, a timeout, a runner failure, a change that `trout registry apply`
+refuses, or a `trout registry admit` that could not decide (exit 3, for example a stale
+root or a toolchain the runner cannot satisfy) is an *error*, not a rejection. Errors are retried in the next run. Intake counts
 them per record asset (its id and update time) in
 `rejections/<name>/<version>.errors.json`; after 3 errors for the same asset it records a
 rejection with stage `errors`. A failed record download counts at most once per UTC
 hour, so a short GitHub outage cannot reject a release. Replacing the release files
 starts over.
 
-To recover, fix the problem and publish a new version. You can also replace the release
-files of the unlisted version with new bytes, which intake retries. A maintainer can
-delete a rejection record through a pull request to force a retry of identical bytes, for
-example after a failure in the test infrastructure.
+To recover, fix the problem and publish a new version. To retry the same, still
+unlisted version instead, first **delete its GitHub release** (the workflow's
+`gh release create` fails when the release already exists), then:
+
+- if the sources must change, also delete the tag, fix and commit, and push the tag
+  again;
+- otherwise re-run the tag's workflow run (or delete and re-push the tag).
+
+Intake retries only a record with new bytes. Identical record bytes stay rejected, so a
+re-run that changes nothing in the record (same sources, same toolchain pin) is skipped.
+A maintainer can delete a rejection record through a pull request to force a retry of
+identical bytes, for example after a failure in the test infrastructure.
 
 If the apply job itself fails, intake comments **Apply failed** on the same issue once,
 and **Apply recovered** when it succeeds again.
@@ -151,9 +172,10 @@ jobs and could reach the run's artifact token, then swap the site artifact (and 
 unsigned `toolchain.txt`) between upload and deploy. Apply and refresh instead dispatch
 `pages.yml`, which executes no package code. It takes no input: every run fetches `main`,
 guards and pin-checks its current head, and deploys exactly that commit, so nobody can
-deploy an older commit and roll back the pin. Runs share one concurrency group, and a
-run whose commit is no longer the head of `main` (with a different site) steps aside for
-the newer run.
+deploy an older commit and roll back the pin. Runs for `main` share one concurrency group
+(the group includes the ref, and runs on other refs deploy nothing), and a run whose
+commit is no longer the head of `main` (with a different site) steps aside for the newer
+run.
 
 Before apply or refresh uses the key, and before Pages deploys, the inline guard checks
 the history since `GUARD_BASELINE_SHA`, which must be on the first-parent chain of
@@ -199,7 +221,10 @@ These settings live in GitHub, not in this repository:
 publishes a copy at `/toolchain.txt`, and package workflows read that copy. Change the pin
 through a pull request, to a commit on `petal-labs/trout` `main` or a tagged commit; the
 guard refuses any other pin. Merging it deploys Pages. Records built with the old pin are then
-rejected until publishers re-run their workflow.
+rejected. To retry such a version, its publisher deletes the GitHub release (and the tag,
+if the sources change) and then re-runs the tag's workflow or re-pushes the tag; the
+workflow cannot create a release that already exists. The new record names the new pin,
+so intake retries it.
 
 ### Operator yanks
 
@@ -214,7 +239,7 @@ reason = "violates POLICY.md: malware"
 ```
 
 The reason follows the same rules as owner reasons: one line, at most 200 characters, no
-control or bidirectional-override characters. Operator yanks win over the owner's file,
+control, line-separator or bidirectional characters (the same set `trout` escapes when printing). Operator yanks win over the owner's file,
 and the owner cannot unyank them. If the file is invalid, intake changes no yanks of that
 package. To lift an operator yank, remove its entry. For security
 withdrawals, use a root revocation.

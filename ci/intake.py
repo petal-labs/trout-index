@@ -204,9 +204,19 @@ def now_epoch(arg: str | None) -> int:
 
 
 def candidate_id(name: str, version: str, repository: str, record_sha256: str) -> str:
-    """A candidate in matrix leg names, binding name, version, repository and record digest:
+    """A candidate, binding name, version, repository and record digest:
     `<name>@<version> <owner>/<repo> <record sha256>`."""
     return f"{name}@{version} {repository} {record_sha256}"
+
+
+SHORT_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def short_id(cid: str) -> str:
+    """The candidate's name in matrix leg (job) names: the first 16 hex digits of the
+    SHA-256 of its id. A full id can reach about 280 characters, which GitHub may truncate
+    in job names; apply maps the short id back to the candidate through the plan."""
+    return hashlib.sha256(cid.encode()).hexdigest()[:16]
 
 
 def canonical_json(value: object) -> bytes:
@@ -764,7 +774,8 @@ def discover_package(index: Path, state_dir: Path, name: str, pkg: dict,
         digest = hashlib.sha256(record).hexdigest()
         if already_rejected(index, name, version, digest=digest):
             continue
-        found.append({**coords, "id": candidate_id(name, version, repo, digest),
+        cid = candidate_id(name, version, repo, digest)
+        found.append({**coords, "id": cid, "short_id": short_id(cid),
                       "record_sha256": digest, "created_at": created})
 
     if not pkg["listed"]:
@@ -874,14 +885,25 @@ def yank_changes(name: str, y: dict, trout: str | None) -> list[dict]:
     return out
 
 
-CANDIDATE_FIELDS = ("id", "name", "version", "tag", "repository", "record_sha256", "record_asset")
+CANDIDATE_FIELDS = ("id", "short_id", "name", "version", "tag", "repository", "record_sha256", "record_asset")
 FAILURE_FIELDS = ("name", "version", "tag", "repository", "record_asset")
 
 
 def cmd_discover_plan(args: argparse.Namespace) -> None:
     state = loads(Path(args.state, "state.json").read_bytes())
     trout = args.trout or None
-    candidates = [{k: c[k] for k in CANDIDATE_FIELDS} for c in state["candidates"]]
+    candidates = []
+    shorts = set()
+    for c in state["candidates"]:
+        c = {k: c[k] for k in CANDIDATE_FIELDS if k != "short_id"}
+        c["short_id"] = short_id(c["id"])
+        # Job names must be unique: a (vanishingly unlikely, or crafted) short id collision
+        # defers the later candidate to a later run instead of failing the whole run.
+        if c["short_id"] in shorts:
+            log("warning", f"{c['name']} {c['version']}: short id collides with another candidate; deferred")
+            continue
+        shorts.add(c["short_id"])
+        candidates.append(c)
     failures = [{k: f[k] for k in FAILURE_FIELDS} for f in state["failures"]]
     yanks: list[dict] = []
     for name, y in sorted(state["yanks"].items()):
@@ -938,11 +960,14 @@ def validate_plan(plan: object) -> dict:
             and valid_coordinates(c)
             and valid_sha256(c["record_sha256"])
             and c["id"] == candidate_id(c["name"], c["version"], c["repository"], c["record_sha256"])
+            and isinstance(c["short_id"], str)
+            and SHORT_ID_RE.fullmatch(c["short_id"]) is not None
+            and c["short_id"] == short_id(c["id"])
         )
-        if not ok or c["id"] in seen or (c["name"], c["version"]) in seen:
+        keys = (c["id"], (c["name"], c["version"]), ("short", c["short_id"])) if ok else ()
+        if not ok or any(k in seen for k in keys):
             raise Fatal("invalid candidate in plan")
-        seen.add(c["id"])
-        seen.add((c["name"], c["version"]))
+        seen.update(keys)
     for f in failures:
         if not isinstance(f, dict) or set(f) != set(FAILURE_FIELDS) or not valid_coordinates(f):
             raise Fatal("invalid download failure in plan")

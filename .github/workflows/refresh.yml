@@ -477,5 +477,6 @@ jobs:
           SHA: ${{ needs.refresh.outputs.deploy_sha }}
         run: |
           # pages.yml deploys the head of main, which is this commit or a newer one.
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no valid pushed commit to deploy"; exit 1; }
           echo "pushed $SHA; requesting a Pages deploy of main"
           gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
