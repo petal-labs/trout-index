@@ -1,0 +1,339 @@
+# Release intake for the Trout public registry.
+#
+#   discover      no secrets, no package code: lists new v* releases of registered
+#                 packages, owner yank requests (.trout/yanks.toml) and operator yanks
+#                 (yanks/), and emits a matrix of candidates.
+#   admit-static  per candidate, no secrets: signature, authorization and the static gates
+#                 (no package code runs).
+#   admit-test    per candidate, no secrets: `trout test`, which runs package code. Nothing
+#                 it produces is consumed; apply reads only its job conclusion from the
+#                 jobs API (a quality check, not a security boundary).
+#   apply         environment `index`, serialized: guard, re-download every candidate from
+#                 the publisher's release, re-run static admission without the key, then
+#                 `trout registry apply` in the one step that holds TROUT_INDEX_KEY.
+#   deploy        Pages, from the pushed commit.
+#   report        records rejections and comments on the "Admission failures" issue.
+#
+# No cache is used anywhere: admit-test runs package code on the default branch.
+name: Intake
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: intake
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  discover:
+    name: Discover
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.discover.outputs.plan }}
+      matrix: ${{ steps.discover.outputs.matrix }}
+      count: ${{ steps.discover.outputs.count }}
+      yank_count: ${{ steps.discover.outputs.yank_count }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: index
+          persist-credentials: false
+
+      - name: Discover releases and yanks
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I index/ci/intake.py discover --index index
+
+  admit-static:
+    name: static ${{ matrix.id }}
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: index
+          persist-credentials: false
+
+      # Built before any package data is on disk, outside every package data directory.
+      - name: Build the pinned trout
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+          cvc5: 'true'
+
+      - name: Download the release
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+          TAG: ${{ matrix.tag }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+          RECORD_SHA256: ${{ matrix.record_sha256 }}
+        run: |
+          python3 -I index/ci/intake.py fetch --repository "$REPOSITORY" --tag "$TAG" \
+            --name "$NAME" --version "$VERSION" --record-sha256 "$RECORD_SHA256" \
+            --dest "$RUNNER_TEMP/candidate"
+
+      - name: Run static admission
+        env:
+          TAG: ${{ matrix.tag }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          dir="$RUNNER_TEMP/candidate"
+          trout registry admit --feed index/feed --registrations index/registrations \
+            --record "$dir/$NAME-$VERSION.record.json" \
+            --bundle "$dir/$NAME-$VERSION.sigstore.json" \
+            --archive "$dir/$NAME-$VERSION.tar" \
+            --tag "$TAG" --gates static
+
+  admit-test:
+    name: test ${{ matrix.id }}
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: index
+          persist-credentials: false
+
+      # Built before any package data is on disk, outside every package data directory.
+      - name: Build the pinned trout
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+          cvc5: 'true'
+
+      - name: Download the release
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+          TAG: ${{ matrix.tag }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+          RECORD_SHA256: ${{ matrix.record_sha256 }}
+        run: |
+          python3 -I index/ci/intake.py fetch --repository "$REPOSITORY" --tag "$TAG" \
+            --name "$NAME" --version "$VERSION" --record-sha256 "$RECORD_SHA256" \
+            --dest "$RUNNER_TEMP/candidate"
+
+      # Package code runs from here on. This must stay the last step: apply reads this
+      # step's conclusion (by name) to tell a test failure from an infrastructure failure.
+      - name: Run the test gate
+        env:
+          TAG: ${{ matrix.tag }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          dir="$RUNNER_TEMP/candidate"
+          trout registry admit --feed index/feed --registrations index/registrations \
+            --record "$dir/$NAME-$VERSION.record.json" \
+            --bundle "$dir/$NAME-$VERSION.sigstore.json" \
+            --archive "$dir/$NAME-$VERSION.tar" \
+            --tag "$TAG" --gates test
+
+  apply:
+    name: Apply
+    needs: [discover, admit-static, admit-test]
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.discover.result == 'success'
+      && (needs.discover.outputs.count != '0' || needs.discover.outputs.yank_count != '0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: index
+    concurrency:
+      group: index-apply
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    outputs:
+      pushed: ${{ steps.push.outputs.sha != '' }}
+      sha: ${{ steps.push.outputs.sha }}
+      results: ${{ steps.prepare.outputs.results }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: index
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard the workflow files
+        working-directory: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARD_REPO: ${{ github.repository }}
+          GUARD_BASELINE_SHA: ${{ vars.GUARD_BASELINE_SHA }}
+        run: bash ci/guard.sh
+
+      - name: Check that the registry is initialized
+        run: |
+          if [[ ! -f index/feed/registry.json ]]; then
+            echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
+            exit 1
+          fi
+
+      - name: Build the pinned trout
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+          cvc5: 'true'
+
+      # No key here. Every candidate is downloaded again from the publisher's release and
+      # re-admitted with the static gates; admit-test contributes only its job conclusion.
+      - name: Re-admit the candidates
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.discover.outputs.plan }}
+        run: |
+          python3 -I index/ci/intake.py prepare --index index \
+            --work "$RUNNER_TEMP/apply" --trout "$(command -v trout)"
+
+      - name: Read the feed generation
+        id: generation
+        if: steps.prepare.outputs.change_count != '0'
+        run: |
+          generation=$(trout registry generation --feed index/feed | head -n 1)
+          if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
+            echo "::error::cannot read the feed generation"
+            exit 1
+          fi
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+
+      # The only step that holds the index key. It runs the pinned trout and nothing else.
+      - name: Apply the changes
+        if: steps.prepare.outputs.change_count != '0'
+        env:
+          TROUT_INDEX_KEY: ${{ secrets.TROUT_INDEX_KEY }}
+          GENERATION: ${{ steps.generation.outputs.generation }}
+        run: |
+          trout registry apply --feed index/feed --registrations index/registrations \
+            --changes "$RUNNER_TEMP/apply/changes.json" --expected-generation "$GENERATION"
+
+      - name: Commit and push
+        id: push
+        if: steps.prepare.outputs.change_count != '0'
+        working-directory: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENERATION: ${{ steps.generation.outputs.generation }}
+        run: |
+          git add -A -- feed registrations
+          if git diff --cached --quiet; then
+            echo "nothing changed"
+            exit 0
+          fi
+          bash ci/push.sh --message "feed: apply changes (generation $((GENERATION + 1)))" \
+            --allow feed registrations --rebase-over registrations rejections
+
+  deploy:
+    name: Deploy
+    needs: apply
+    if: always() && needs.apply.result == 'success' && needs.apply.outputs.pushed == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      ref: ${{ needs.apply.outputs.sha }}
+
+  report:
+    name: Report
+    needs: [discover, apply]
+    if: always() && github.ref == 'refs/heads/main' && needs.discover.result == 'success' && needs.apply.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: index
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record rejections
+        id: rejections
+        env:
+          RESULTS: ${{ needs.apply.outputs.results }}
+        run: |
+          python3 -I index/ci/intake.py rejections --index index --run-url "$RUN_URL" \
+            --comment "$RUNNER_TEMP/comment.md"
+
+      - name: Commit the rejection records
+        if: steps.rejections.outputs.rejected != '0'
+        working-directory: index
+        run: |
+          git add -A -- rejections
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          bash ci/push.sh --message "rejections: record admission failures" \
+            --allow rejections --rebase-over feed registrations rejections
+
+      - name: Comment on the tracking issue
+        env:
+          APPLY_RESULT: ${{ needs.apply.result }}
+        run: |
+          comment="$RUNNER_TEMP/comment.md"
+          if [[ "$APPLY_RESULT" != "success" ]]; then
+            {
+              echo "### Apply failed"
+              echo
+              echo "The apply job ended with \`$APPLY_RESULT\`. See the [workflow run]($RUN_URL)."
+            } >> "$comment"
+          fi
+          if [[ ! -s "$comment" ]]; then
+            echo "nothing to report"
+            exit 0
+          fi
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --search 'in:title "Admission failures"' --json number,title \
+            --jq '[.[] | select(.title == "Admission failures")][0].number // empty')
+          if [[ ! "$issue" =~ ^[0-9]+$ ]]; then
+            echo "::error::no open issue titled \"Admission failures\"; create it so failures can be reported"
+            cat "$comment"
+            exit 1
+          fi
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$comment"

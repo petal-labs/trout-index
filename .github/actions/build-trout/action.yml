@@ -1,0 +1,91 @@
+name: Build the pinned trout
+description: >
+  Builds trout from the commit pinned in toolchain.txt, fresh on every run (no cache),
+  puts it on PATH, and optionally installs the pinned cvc5. Run it before any package data
+  is on disk.
+inputs:
+  toolchain:
+    description: Path to toolchain.txt in the trout-index checkout.
+    required: true
+  cvc5:
+    description: Install and check the pinned cvc5 ('true' or 'false').
+    required: false
+    default: 'false'
+outputs:
+  commit:
+    description: The pinned trout commit.
+    value: ${{ steps.pin.outputs.commit }}
+  bin:
+    description: Path of the trout binary.
+    value: ${{ steps.path.outputs.bin }}
+runs:
+  using: composite
+  steps:
+    - name: Read the toolchain pin
+      id: pin
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        commit=$(sed -n 's/^trout_commit=//p' "$TOOLCHAIN")
+        cvc5=$(sed -n 's/^cvc5=//p' "$TOOLCHAIN")
+        if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$cvc5" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::toolchain.txt must name one trout_commit and one cvc5 version"
+          exit 1
+        fi
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+        echo "cvc5=$cvc5" >> "$GITHUB_OUTPUT"
+
+    - name: Check out the pinned trout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: petal-labs/trout
+        ref: ${{ steps.pin.outputs.commit }}
+        path: trout-src
+        persist-credentials: false
+
+    - name: Build the pinned trout
+      shell: bash
+      working-directory: trout-src
+      run: |
+        # The pinned commit's own toolchain file wins; otherwise build with stable.
+        if [[ -f rust-toolchain.toml || -f rust-toolchain ]]; then
+          rustup toolchain install --profile minimal --no-self-update
+          cargo build --locked --release -p trout-cli
+        else
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --locked --release -p trout-cli
+        fi
+        install -D -m 0755 target/release/trout "$RUNNER_TEMP/trout-bin/trout"
+
+    - name: Put trout on the path
+      id: path
+      shell: bash
+      env:
+        COMMIT: ${{ steps.pin.outputs.commit }}
+      run: |
+        version=$("$RUNNER_TEMP/trout-bin/trout" --version)
+        if [[ "$version" != *"+$COMMIT" ]]; then
+          echo "::error::the trout binary was not built from the pinned commit"
+          exit 1
+        fi
+        echo "$RUNNER_TEMP/trout-bin" >> "$GITHUB_PATH"
+        echo "bin=$RUNNER_TEMP/trout-bin/trout" >> "$GITHUB_OUTPUT"
+
+    - name: Install the pinned cvc5
+      if: inputs.cvc5 == 'true'
+      shell: bash
+      run: bash trout-src/ci/install-cvc5.sh
+
+    - name: Check the cvc5 version
+      if: inputs.cvc5 == 'true'
+      shell: bash
+      env:
+        CVC5: ${{ steps.pin.outputs.cvc5 }}
+      run: |
+        banner=$(cvc5 --version)
+        banner=${banner%%$'\n'*}
+        if [[ "$banner" != *"version $CVC5 "* ]]; then
+          echo "::error::installed cvc5 does not match the pinned version"
+          exit 1
+        fi

@@ -1,0 +1,142 @@
+# Daily metadata refresh: expires stale pending claims, then re-signs feed documents that
+# are within half their lifetime of expiry (`trout registry refresh`), and deploys Pages.
+#
+# This is the normal path only. The index key rotation re-sign (refresh with
+# --expected-feed-digest) is a manual operator procedure; see PUBLISHING.md.
+name: Refresh
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  expire:
+    name: Expire stale claims
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: index-apply
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: index
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Remove claims older than 30 days
+        run: python3 -I index/ci/intake.py expire --index index
+
+      - name: Commit and push
+        working-directory: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -A -- registrations
+          if git diff --cached --quiet; then
+            echo "no expired claims"
+            exit 0
+          fi
+          bash ci/push.sh --message "registrations: expire stale claims" \
+            --allow registrations --rebase-over registrations rejections
+
+  refresh:
+    name: Refresh
+    needs: expire
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: index
+    concurrency:
+      group: index-apply
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      pushed: ${{ steps.push.outputs.sha != '' }}
+      sha: ${{ steps.push.outputs.sha }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: index
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard the workflow files
+        working-directory: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARD_REPO: ${{ github.repository }}
+          GUARD_BASELINE_SHA: ${{ vars.GUARD_BASELINE_SHA }}
+        run: bash ci/guard.sh
+
+      - name: Check that the registry is initialized
+        run: |
+          if [[ ! -f index/feed/registry.json ]]; then
+            echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
+            exit 1
+          fi
+
+      - name: Build the pinned trout
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+
+      - name: Read the feed generation
+        id: generation
+        run: |
+          generation=$(trout registry generation --feed index/feed | head -n 1)
+          if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
+            echo "::error::cannot read the feed generation"
+            exit 1
+          fi
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+
+      # The only step that holds the index key. No --expected-feed-digest: after an index
+      # key rotation this refuses, and the operator runs the documented manual re-sign.
+      - name: Refresh the feed
+        env:
+          TROUT_INDEX_KEY: ${{ secrets.TROUT_INDEX_KEY }}
+          GENERATION: ${{ steps.generation.outputs.generation }}
+        run: trout registry refresh --feed index/feed --expected-generation "$GENERATION"
+
+      - name: Commit and push
+        id: push
+        working-directory: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -A -- feed
+          if git diff --cached --quiet; then
+            echo "nothing to refresh"
+            exit 0
+          fi
+          bash ci/push.sh --message "feed: refresh signatures" \
+            --allow feed --rebase-over registrations rejections
+
+  deploy:
+    name: Deploy
+    needs: refresh
+    if: always() && needs.refresh.result == 'success' && needs.refresh.outputs.pushed == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      ref: ${{ needs.refresh.outputs.sha }}

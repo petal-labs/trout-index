@@ -1,0 +1,5 @@
+# Lock and staging directories that `trout registry apply` and `refresh` create next to feed/.
+/.feed-lock
+/.feed-staging-*
+.DS_Store
+__pycache__/

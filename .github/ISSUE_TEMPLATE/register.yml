@@ -1,0 +1,35 @@
+name: Register a package
+description: Claim a package name for the Trout public registry (trout:public).
+title: "Register a package"
+labels: [register]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A bot checks the claim and replies within a few minutes. The claim stays pending
+        until the first release signed by the workflow below is admitted, and expires after
+        30 days without one. See PUBLISHING.md and POLICY.md.
+  - type: input
+    id: name
+    attributes:
+      label: Package name
+      description: Lowercase letters, digits and single `-`; starts with a letter; at most 64 characters. Must equal `[package] name` in trout.toml.
+      placeholder: trout-example
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: Repository
+      description: The public GitHub repository that publishes the package, as `<owner>/<repo>`.
+      placeholder: your-org/trout-example
+    validations:
+      required: true
+  - type: input
+    id: workflow
+    attributes:
+      label: Workflow file
+      description: The workflow that signs releases. Keep the default unless you renamed it.
+      value: .github/workflows/publish.yml
+    validations:
+      required: true

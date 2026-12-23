@@ -1,0 +1,111 @@
+# Deploys feed/ (plus toolchain.txt) to GitHub Pages.
+#
+# Runs on human pushes to main that touch the feed or the toolchain pin, and is called by
+# intake.yml and refresh.yml after they push, because pushes made with GITHUB_TOKEN do not
+# trigger workflows. Only committed trees are deployed.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'feed/**'
+      - toolchain.txt
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to deploy.
+        type: string
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Choose the commit
+        id: ref
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          ref=${INPUT_REF:-$EVENT_SHA}
+          if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the commit to deploy must be a full SHA"
+            exit 1
+          fi
+          echo "sha=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.sha }}
+          path: index
+          persist-credentials: false
+
+      - name: Check that the commit is on main
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+        working-directory: index
+        run: |
+          git fetch --quiet --no-tags origin main
+          if ! git merge-base --is-ancestor "$SHA" FETCH_HEAD; then
+            echo "::error::$SHA is not on main"
+            exit 1
+          fi
+
+      - name: Assemble the site
+        working-directory: index
+        run: |
+          if [[ ! -f feed/registry.json ]]; then
+            echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
+            exit 1
+          fi
+          if ! grep -Eq '^trout_commit=[0-9a-f]{40}$' toolchain.txt || ! grep -Eq '^cvc5=[0-9]+\.[0-9]+\.[0-9]+$' toolchain.txt \
+             || [[ $(wc -l < toolchain.txt) -ne 2 ]]; then
+            echo "::error::toolchain.txt must hold exactly one trout_commit line and one cvc5 line"
+            exit 1
+          fi
+          if [[ -n "$(find feed -type l)" ]]; then
+            echo "::error::feed/ must not contain symlinks"
+            exit 1
+          fi
+          site="$RUNNER_TEMP/site"
+          mkdir -p "$site"
+          cp -R feed/. "$site/"
+          # toolchain.txt lives at the repository root; this copy is the one the package
+          # workflow template reads.
+          cp toolchain.txt "$site/toolchain.txt"
+
+      # The artifact name includes the deployed commit. When intake calls this workflow,
+      # admit-test jobs in the same run have run package code with an artifact upload token;
+      # they cannot know this name in advance, so they cannot pre-empt the site artifact.
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          name: pages-${{ steps.ref.outputs.sha }}
+          path: ${{ runner.temp }}/site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: pages-${{ steps.ref.outputs.sha }}

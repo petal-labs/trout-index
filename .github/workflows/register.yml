@@ -1,0 +1,209 @@
+# Registration bot: turns a "Register a package" issue into a pending claim,
+# registrations/<name>.json on main. Holds only this repository's GITHUB_TOKEN; runs no
+# package code. The issue body is attacker-controlled: it reaches shell steps only through
+# env, and only after ci/intake.py parse-issue validated it.
+name: Register
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions: {}
+
+concurrency:
+  group: registrations
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  register:
+    name: Register
+    if: github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'register')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ github.event.issue.number }}
+    steps:
+      - name: Check out trout-index
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: index
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read the form
+        id: form
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: python3 -I index/ci/intake.py parse-issue
+
+      - name: Check the repository
+        id: repo
+        if: steps.form.outputs.ok == 'true'
+        env:
+          REPO: ${{ steps.form.outputs.repository }}
+        run: |
+          if [[ ! "$REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "problem=the repository must be owner/repo on GitHub" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! info=$(gh api "repos/$REPO" --jq '[.full_name, .private, .visibility] | @tsv' 2>/dev/null); then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "problem=the repository does not exist or is not public" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          IFS=$'\t' read -r full private visibility <<<"$info"
+          if [[ "$private" != "false" || "$visibility" != "public" ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "problem=the repository does not exist or is not public" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$full" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "problem=the repository name could not be canonicalized" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fulcio certificates spell the repository exactly as GitHub does.
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "full_name=$full" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the registry is initialized
+        id: feed
+        if: steps.repo.outputs.ok == 'true'
+        run: |
+          if [[ -f index/feed/registry.json ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the pinned trout
+        if: steps.feed.outputs.ok == 'true'
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+
+      - name: Record the claim
+        id: claim
+        if: steps.feed.outputs.ok == 'true'
+        working-directory: index
+        env:
+          NAME: ${{ steps.form.outputs.name }}
+          REPO: ${{ steps.repo.outputs.full_name }}
+          WORKFLOW: ${{ steps.form.outputs.workflow }}
+        run: |
+          [[ "$NAME" =~ ^[a-z][a-z0-9-]{0,63}$ && "$NAME" != *- && "$NAME" != *--* ]] || exit 1
+          [[ "$REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || exit 1
+          [[ "$WORKFLOW" =~ ^\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}\.ya?ml$ ]] || exit 1
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          for attempt in 1 2 3 4 5; do
+            # Start each attempt from the current main, so the check sees every claim and
+            # listing that landed meanwhile.
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --quiet origin main
+            git checkout --quiet --detach origin/main
+            git reset --quiet --hard origin/main
+            if [[ ! -f feed/registry.json ]]; then
+              echo "feed/registry.json is missing: the registry is not initialized yet" > "$RUNNER_TEMP/check.txt"
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            file="registrations/$NAME.json"
+            if [[ -e "$file" ]]; then
+              echo "the name already has a pending claim" > "$RUNNER_TEMP/check.txt"
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! trout registry register-check --feed feed --registrations registrations \
+                --name "$NAME" --repository "$REPO" --workflow "$WORKFLOW" \
+                > "$RUNNER_TEMP/claim.json" 2> "$RUNNER_TEMP/check.txt"; then
+              cat "$RUNNER_TEMP/check.txt" >&2
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            mkdir -p registrations
+            cp "$RUNNER_TEMP/claim.json" "$file"
+            git add -- "$file"
+            if bash ci/push.sh --message "registrations: claim $NAME for $REPO" --retries 0 --allow registrations; then
+              echo "ok=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "push rejected; retrying from the new main (attempt $attempt)"
+            git reset --quiet --hard origin/main
+          done
+          echo "could not push the claim; main kept moving" > "$RUNNER_TEMP/check.txt"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+
+      - name: Reply and close
+        if: steps.claim.outputs.ok == 'true'
+        env:
+          NAME: ${{ steps.form.outputs.name }}
+          REPO: ${{ steps.repo.outputs.full_name }}
+          WORKFLOW: ${{ steps.form.outputs.workflow }}
+        run: |
+          {
+            echo "Registered \`$NAME\` for \`$REPO\` (workflow \`$WORKFLOW\`). The claim is pending."
+            echo
+            echo "Next steps:"
+            echo
+            echo "1. In \`$REPO\`, run \`trout publish --init-workflow\` and commit \`$WORKFLOW\`."
+            echo "2. Set \`[package] name = \"$NAME\"\` in \`trout.toml\` and push a tag \`v<version>\` matching its version."
+            echo "3. The index admits the release within about 15 minutes. The claim expires 30 days from now if no release is admitted."
+            echo
+            echo "See [PUBLISHING.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/PUBLISHING.md)."
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          gh issue close "$ISSUE" --repo "$GITHUB_REPOSITORY" --reason completed
+
+      - name: Reply with the problem
+        if: always() && steps.claim.outputs.ok != 'true'
+        env:
+          FORM_PROBLEM: ${{ steps.form.outputs.problem }}
+          REPO_PROBLEM: ${{ steps.repo.outputs.problem }}
+          FEED_OK: ${{ steps.feed.outputs.ok }}
+        run: |
+          {
+            echo "This registration was not recorded."
+            echo
+            if [[ -n "$FORM_PROBLEM" ]]; then
+              echo "The form is invalid:"
+              echo
+              echo '```text'
+              printf '%s\n' "$FORM_PROBLEM" | python3 -I index/ci/intake.py sanitize
+              echo
+              echo '```'
+            elif [[ -n "$REPO_PROBLEM" ]]; then
+              echo "The repository check failed:"
+              echo
+              echo '```text'
+              printf '%s\n' "$REPO_PROBLEM" | python3 -I index/ci/intake.py sanitize
+              echo
+              echo '```'
+            elif [[ "$FEED_OK" == "false" ]]; then
+              echo "The registry is not initialized yet, so no names can be claimed. A maintainer will follow up."
+            elif [[ -s "$RUNNER_TEMP/check.txt" ]]; then
+              echo "The name check failed:"
+              echo
+              echo '```text'
+              python3 -I index/ci/intake.py sanitize < "$RUNNER_TEMP/check.txt"
+              echo
+              echo '```'
+            else
+              echo "The registration workflow failed; see the run log."
+            fi
+            echo
+            echo "Edit the issue to try again, or wait for a maintainer. See [POLICY.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/POLICY.md)."
+            echo "[Workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-label needs-human
