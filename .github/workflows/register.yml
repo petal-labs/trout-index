@@ -101,7 +101,9 @@ jobs:
           NAME: ${{ steps.form.outputs.name }}
           REPO: ${{ steps.repo.outputs.full_name }}
           WORKFLOW: ${{ steps.form.outputs.workflow }}
+          AUTHOR_ID: ${{ github.event.issue.user.id }}
         run: |
+          [[ "$AUTHOR_ID" =~ ^[1-9][0-9]{0,19}$ ]] || exit 1
           [[ "$NAME" =~ ^[a-z][a-z0-9-]{0,63}$ && "$NAME" != *- && "$NAME" != *--* ]] || exit 1
           [[ "$REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || exit 1
           [[ "$WORKFLOW" =~ ^\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}\.ya?ml$ ]] || exit 1
@@ -124,10 +126,12 @@ jobs:
               echo "ok=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            # Pending claims cost API calls on every intake run: at most 3 per owner.
-            pending=$(python3 -I ci/intake.py pending-claims --index . --owner "${REPO%%/*}")
+            # Pending claims cost API calls on every intake run: at most 3 per issue author,
+            # counted by numeric user id from registrations/.authors, so nobody can use up
+            # another person's quota by naming their repository.
+            pending=$(python3 -I ci/intake.py pending-claims --index . --author-id "$AUTHOR_ID")
             if [[ ! "$pending" =~ ^[0-9]+$ || "$pending" -ge 3 ]]; then
-              echo "the repository owner already has 3 pending claims; publish a release for one of them first" > "$RUNNER_TEMP/check.txt"
+              echo "you already have 3 pending claims; publish a release for one of them first" > "$RUNNER_TEMP/check.txt"
               echo "ok=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -144,7 +148,8 @@ jobs:
             fi
             mkdir -p registrations
             cp "$RUNNER_TEMP/claim.json" "$file"
-            git add -- "$file"
+            python3 -I ci/intake.py record-author --index . --name "$NAME" --author-id "$AUTHOR_ID"
+            git add -- "$file" registrations/.authors
             if bash ci/push.sh --message "registrations: claim $NAME for $REPO" --retries 0 --allow registrations; then
               echo "ok=true" >> "$GITHUB_OUTPUT"
               exit 0

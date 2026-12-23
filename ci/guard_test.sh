@@ -370,6 +370,48 @@ pulls_for "$MERGED" 27 owner "$HEAD_SHA"
 git clone -q --depth 1 "file://$repo_dir" "$work/shallow-clone"
 expect fail "shallow checkout" "$work/shallow-clone"
 
+# 18. Merges: parent order, the baseline on the first-parent chain, rebase merges.
+start swapped
+pr_squash "$repo_dir" .github/workflows/x.yml
+pulls_for "$MERGED" 30 owner "$HEAD_SHA"
+# A merge whose first parent is the old root: its tree rolls protected paths back to the
+# root, and the first-parent walk sees it as unchanged.
+swapped=$(git -C "$repo_dir" commit-tree "$root^{tree}" -p "$root" -p "$MERGED" -m "swapped merge")
+git -C "$repo_dir" reset -q --hard "$swapped"
+echo '[]' | fixture "repos/$REPO/commits/$swapped/pulls"
+expect fail "swapped-parent merge that rolls back protected paths" "$repo_dir"
+expect fail "baseline reachable only through a second parent" "$repo_dir" GUARD_BASELINE_SHA="$MERGED"
+start swapped-pr
+git -C "$repo_dir" checkout -q -b topic
+HEAD_SHA=$(change "$repo_dir" .github/workflows/x.yml)
+git -C "$repo_dir" checkout -q main
+change "$repo_dir" feed/registry.json >/dev/null
+main_tip=$(git -C "$repo_dir" rev-parse HEAD)
+git -C "$repo_dir" merge -q --no-ff -m "merge" topic
+merged_tree=$(git -C "$repo_dir" rev-parse 'HEAD^{tree}')
+swapped=$(git -C "$repo_dir" commit-tree "$merged_tree" -p "$HEAD_SHA" -p "$main_tip" -m "swapped")
+git -C "$repo_dir" reset -q --hard "$swapped"
+pulls_for "$swapped" 31 owner "$HEAD_SHA"
+expect fail "merge of a pull request with its parents swapped" "$repo_dir"
+start data-merge
+git -C "$repo_dir" checkout -q -b topic
+change "$repo_dir" feed/registry.json >/dev/null
+git -C "$repo_dir" checkout -q main
+change "$repo_dir" feed/other.json >/dev/null
+git -C "$repo_dir" merge -q --no-ff -m "unreviewed data merge" topic
+echo '[]' | fixture "repos/$REPO/commits/$(git -C "$repo_dir" rev-parse HEAD)/pulls"
+expect fail "merge commit without a pull request, even without protected changes" "$repo_dir"
+start rebase
+git -C "$repo_dir" checkout -q -b topic
+change "$repo_dir" .github/workflows/x.yml >/dev/null
+HEAD_SHA=$(change "$repo_dir" ci/x.sh)
+git -C "$repo_dir" checkout -q main
+git -C "$repo_dir" merge -q --ff-only topic
+pulls_for "$HEAD_SHA" 32 owner "$HEAD_SHA"
+first=$(git -C "$repo_dir" rev-parse HEAD^)
+echo '[]' | fixture "repos/$REPO/commits/$first/pulls"
+expect fail "rebase merge of a multi-commit pull request" "$repo_dir"
+
 echo
 echo "$passed passed, $failed failed"
 [[ "$failed" -eq 0 ]]

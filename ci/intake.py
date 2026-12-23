@@ -7,13 +7,16 @@ file: they run only inline workflow shell and trout built from the pin.
 
 Subcommands:
   parse-issue      read a registration issue form body (env ISSUE_BODY), print validated fields
-  pending-claims   count the pending claims of a repository owner
+  pending-claims   count the pending claims an issue author made (registrations/.authors)
+  record-author    record a new claim's issue author in registrations/.authors
+  prune-authors    drop registrations/.authors entries of listed or expired claims
   sanitize         make text from stdin safe to quote in an issue comment
   discover-fetch   list new releases and fetch yank files of registered packages
   discover-plan    turn that state into the plan file and the admission matrix (needs trout
                    only when there are yank files, which `trout registry yanks` validates)
   fetch            download one release's record, bundle and archive, with size limits
-  report           record rejections and repeated errors under rejections/, write a comment
+  report           record rejections and repeated errors (releases, record downloads, yank
+                   changes) under rejections/, write a comment
 
 Every value from GitHub (issue bodies, release metadata, files in a publisher's
 repository) is untrusted: it is checked against strict patterns before it is used in a
@@ -51,10 +54,11 @@ MAX_PLAN = 256 << 10
 
 MAX_CANDIDATES = 16  # per run
 MAX_PER_PACKAGE = 2  # candidates per package per run
-MAX_RECORD_FETCHES_PER_PACKAGE = 6
+MAX_RECORD_FETCHES_PER_PACKAGE = 6  # record downloads per package per run
+MAX_FAILURES = 50  # record download failures carried to report per run
 MAX_YANKS_PER_PACKAGE = 20
 MAX_YANKS_PER_RUN = 50
-MAX_ERRORS = 3  # repeated `error` results for the same record bytes before a rejection
+MAX_ERRORS = 3  # repeated errors for the same record asset (or yank state) before giving up
 GRAPHQL_BATCH = 25
 RELEASES_PER_REPO = 50
 MAX_TEXT = 1000  # transport bound for yank reasons in the plan (trout validates them)
@@ -73,6 +77,8 @@ IDENTITY_RE = re.compile(
     rf"https://github\.com/({OWNER_RE}/{REPO_NAME_RE})/(\.github/workflows/[A-Za-z0-9._-]+)@refs/tags/v\*"
 )
 TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+# A release asset: GraphQL node id and update time; replacing the asset changes both.
+ASSET_KEY_RE = re.compile(r"[A-Za-z0-9_=-]{1,200}@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 RUN_URL_RE = re.compile(
     r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+(?:/attempts/[0-9]+)?"
 )
@@ -167,6 +173,10 @@ def valid_version(version: object) -> bool:
 
 def valid_sha256(value: object) -> bool:
     return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
+
+
+def valid_asset_key(value: object) -> bool:
+    return isinstance(value, str) and ASSET_KEY_RE.fullmatch(value) is not None
 
 
 def valid_text(value: object) -> bool:
@@ -298,25 +308,33 @@ def http_get(url: str, limit: int, **kw) -> bytes:
     return http_request(url, limit, **kw)
 
 
-def graphql(query: str, variables: dict) -> dict:
+class GraphQLFailure(Exception):
+    """A GraphQL request that failed as a whole, with no error tied to one repository."""
+
+
+def graphql(query: str, variables: dict) -> tuple[dict, list[dict]]:
+    """(data, errors). A rate limit raises RateLimited; a request that fails as a whole
+    raises GraphQLFailure."""
     body = json.dumps({"query": query, "variables": variables}).encode()
-    raw = http_request(f"{API}/graphql", MAX_API, accept="application/json", api=True, body=body)
+    try:
+        raw = http_request(f"{API}/graphql", MAX_API, accept="application/json", api=True, body=body)
+    except (Fatal, NotFound) as e:
+        raise GraphQLFailure(type(e).__name__ if isinstance(e, NotFound) else str(e)) from None
     try:
         doc = loads(raw)
     except ValueError:
-        raise Fatal("the GraphQL API returned invalid JSON") from None
+        raise GraphQLFailure("invalid JSON") from None
     if not isinstance(doc, dict):
-        raise Fatal("the GraphQL API returned no object")
-    for err in doc.get("errors") or []:
-        kind = err.get("type") if isinstance(err, dict) else None
-        if kind == "RATE_LIMITED":
-            raise RateLimited("GraphQL rate limit")
-        if kind != "NOT_FOUND":
-            raise Fatal(f"GraphQL error {sanitize_line(str(kind))}")
+        raise GraphQLFailure("no JSON object")
+    errors = doc.get("errors") or []
+    if not isinstance(errors, list) or not all(isinstance(e, dict) for e in errors):
+        raise GraphQLFailure("malformed errors")
+    if any(e.get("type") == "RATE_LIMITED" for e in errors):
+        raise RateLimited("GraphQL rate limit")
     data = doc.get("data")
     if not isinstance(data, dict):
-        raise Fatal("the GraphQL API returned no data")
-    return data
+        raise GraphQLFailure("no data")
+    return data, errors
 
 
 # ---------------------------------------------------------------------------
@@ -435,12 +453,35 @@ def errors_path(index: Path, name: str, version: str) -> Path:
     return index / "rejections" / name / f"{version}.errors.json"
 
 
-def already_rejected(index: Path, name: str, version: str, digest: str) -> bool:
+def yank_errors_path(index: Path, name: str) -> Path:
+    return index / "rejections" / name / "yanks.json"
+
+
+def read_doc(path: Path) -> dict:
     try:
-        doc = loads(rejection_path(index, name, version).read_text(encoding="utf-8"))
+        doc = loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(doc, dict) and doc.get("record_sha256") == digest
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def already_rejected(index: Path, name: str, version: str, *, digest: str | None = None,
+                     asset: str | None = None) -> bool:
+    """Whether these record bytes (by digest) or this record asset (by id and update time)
+    already have a rejection."""
+    doc = read_doc(rejection_path(index, name, version))
+    return bool(doc) and (
+        (digest is not None and doc.get("record_sha256") == digest)
+        or (asset is not None and doc.get("record_asset") == asset)
+    )
+
+
+def blocked_yanks(index: Path, name: str) -> str | None:
+    """The yank-state key whose changes failed MAX_ERRORS times, if any."""
+    doc = read_doc(yank_errors_path(index, name))
+    if isinstance(doc.get("errors"), int) and doc["errors"] >= MAX_ERRORS and valid_sha256(doc.get("key")):
+        return doc["key"]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -464,12 +505,14 @@ def download_url(repo: str, tag: str, asset: str) -> str:
     return f"https://github.com/{repo}/releases/download/{tag}/{asset}"
 
 
-def release_assets(assets: object, name: str, version: str) -> dict[str, int] | None:
-    """Sizes of the three expected assets, by role, or None if one is missing."""
-    by_name: dict[str, int] = {}
+def release_assets(assets: object, name: str, version: str) -> dict[str, dict] | None:
+    """The three expected assets by role ({"size", "key"}), or None if one is missing. The
+    key `<asset id>@<updated at>` changes whenever the asset is replaced."""
+    by_name: dict[str, dict] = {}
     for a in assets if isinstance(assets, list) else []:
         if isinstance(a, dict) and isinstance(a.get("name"), str) and isinstance(a.get("size"), int):
-            by_name[a["name"]] = a["size"]
+            key = f"{a.get('id')}@{a.get('updatedAt')}"
+            by_name[a["name"]] = {"size": a["size"], "key": key if valid_asset_key(key) else None}
     out = {}
     for role, asset in asset_names(name, version).items():
         if asset not in by_name:
@@ -482,55 +525,115 @@ REPO_FIELDS = """
     nameWithOwner
     isPrivate
     releases(first: %d, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { tagName isDraft createdAt releaseAssets(first: 20) { nodes { name size } } }
+      nodes { tagName isDraft createdAt releaseAssets(first: 20) { nodes { id name size updatedAt } } }
     }
     yanks: object(expression: "HEAD:.trout/yanks.toml") {
       __typename
-      ... on Blob { byteSize isBinary isTruncated text }
+      ... on Blob { byteSize isBinary isTruncated }
     }
 """ % RELEASES_PER_REPO
 
+YANK_TEXT_QUERY = """
+query($o: String!, $n: String!) {
+  repository(owner: $o, name: $n) {
+    object(expression: "HEAD:.trout/yanks.toml") {
+      __typename
+      ... on Blob { byteSize isBinary isTruncated text }
+    }
+  }
+}
+"""
+
+ALIAS_RE = re.compile(r"r(0|[1-9][0-9]{0,3})")
+
 
 def fetch_repositories(repos: list[str]) -> dict[str, dict | None]:
-    """Releases and `.trout/yanks.toml` of each repository through batched GraphQL queries
-    (one request per 25 repositories). None marks a missing or private repository."""
+    """Releases and `.trout/yanks.toml` metadata of each repository through batched GraphQL
+    queries (one request per 25 repositories). None marks a repository that is missing,
+    private, or whose part of the answer failed."""
     out: dict[str, dict | None] = {}
     for start in range(0, len(repos), GRAPHQL_BATCH):
-        batch = repos[start : start + GRAPHQL_BATCH]
-        params, fields, variables = [], [], {}
-        for i, repo in enumerate(batch):
-            owner, name = repo.split("/", 1)
-            params.append(f"$o{i}: String!, $n{i}: String!")
-            fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{REPO_FIELDS}}}")
-            variables[f"o{i}"] = owner
-            variables[f"n{i}"] = name
-        query = f"query({', '.join(params)}) {{ {' '.join(fields)} }}"
-        data = graphql(query, variables)
-        for i, repo in enumerate(batch):
-            node = data.get(f"r{i}")
-            if not isinstance(node, dict) or node.get("isPrivate") is not False:
-                out[repo] = None
-            else:
-                out[repo] = node
+        fetch_batch(repos[start : start + GRAPHQL_BATCH], out)
     return out
 
 
-def yank_blob(node: dict) -> tuple[str, str | None]:
-    """(`absent`|`present`|`error`, text) for a repository's `.trout/yanks.toml`."""
+def fetch_batch(batch: list[str], out: dict[str, dict | None]) -> None:
+    """One batched query. If it fails as a whole, the batch is split and retried down to
+    single repositories, so one bad repository never hides the others."""
+    params, fields, variables = [], [], {}
+    for i, repo in enumerate(batch):
+        owner, name = repo.split("/", 1)
+        params.append(f"$o{i}: String!, $n{i}: String!")
+        fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{REPO_FIELDS}}}")
+        variables[f"o{i}"] = owner
+        variables[f"n{i}"] = name
+    query = f"query({', '.join(params)}) {{ {' '.join(fields)} }}"
+    try:
+        data, errors = graphql(query, variables)
+        failed: dict[int, str] = {}
+        for err in errors:
+            path = err.get("path")
+            m = ALIAS_RE.fullmatch(path[0]) if isinstance(path, list) and path and isinstance(path[0], str) else None
+            if m is None or int(m.group(1)) >= len(batch):
+                raise GraphQLFailure("an error not tied to one repository")
+            failed[int(m.group(1))] = str(err.get("type"))
+    except GraphQLFailure as e:
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            fetch_batch(batch[:mid], out)
+            fetch_batch(batch[mid:], out)
+            return
+        log("warning", f"{batch[0]}: cannot read the repository ({e}); unreachable this run")
+        out[batch[0]] = None
+        return
+    for i, repo in enumerate(batch):
+        node = data.get(f"r{i}")
+        if i in failed and failed[i] != "NOT_FOUND":
+            log("warning", f"{repo}: GraphQL error {sanitize_line(failed[i], 40)}; unreachable this run")
+        if i in failed or not isinstance(node, dict) or node.get("isPrivate") is not False:
+            out[repo] = None
+        else:
+            out[repo] = node
+
+
+def yank_meta(node: dict) -> str:
+    """`absent`, `present` or `error` for a repository's `.trout/yanks.toml` metadata."""
     obj = node.get("yanks")
     if obj is None:
-        return "absent", None
+        return "absent"
     if (
-        not isinstance(obj, dict)
+        isinstance(obj, dict)
+        and obj.get("__typename") == "Blob"
+        and obj.get("isBinary") is False
+        and isinstance(obj.get("byteSize"), int)
+        and obj["byteSize"] <= MAX_YANKS
+    ):
+        return "present"
+    return "error"
+
+
+def fetch_yank_text(repo: str) -> str | None:
+    """The text of `.trout/yanks.toml` in one repository, or None if it cannot be read
+    within MAX_YANKS bytes."""
+    owner, name = repo.split("/", 1)
+    try:
+        data, errors = graphql(YANK_TEXT_QUERY, {"o": owner, "n": name})
+    except GraphQLFailure:
+        return None
+    obj = (data.get("repository") or {}).get("object") if isinstance(data.get("repository"), dict) else None
+    if (
+        errors
+        or not isinstance(obj, dict)
         or obj.get("__typename") != "Blob"
         or obj.get("isBinary") is not False
         or obj.get("isTruncated") is not False
         or not isinstance(obj.get("byteSize"), int)
         or obj["byteSize"] > MAX_YANKS
         or not isinstance(obj.get("text"), str)
+        or len(obj["text"].encode("utf-8")) > MAX_YANKS
     ):
-        return "error", None
-    return "present", obj["text"]
+        return None
+    return obj["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -564,23 +667,26 @@ def cmd_discover_fetch(args: argparse.Namespace) -> None:
                                           "yank_reason": v.get("yank_reason")}
         packages[name] = {"repos": repos, "listed": name in listed, "versions": versions}
 
+    stop = "GitHub rate limit reached; stopping this run (the next run retries)"
     all_repos = sorted({r for p in packages.values() for r in p["repos"]})
     try:
         nodes = fetch_repositories(all_repos)
     except RateLimited:
-        raise Fatal("GitHub rate limit reached; stopping this run (the next run retries)") from None
+        raise Fatal(stop) from None
 
     candidates: list[dict] = []
+    failures: list[dict] = []
     yank_files: dict[str, dict] = {}
     for name, pkg in packages.items():
         try:
-            found, yanks = discover_package(index, state_dir, name, pkg, nodes)
+            found, yanks, failed = discover_package(index, state_dir, name, pkg, nodes)
         except RateLimited:
-            raise Fatal("GitHub rate limit reached; stopping this run (the next run retries)") from None
+            raise Fatal(stop) from None
         except Exception as e:  # noqa: BLE001 - one package never stops the others
             log("warning", f"{name}: skipped this run ({type(e).__name__})")
             continue
         candidates.extend(found)
+        failures.extend(failed)
         if yanks is not None:
             yank_files[name] = yanks
 
@@ -588,19 +694,22 @@ def cmd_discover_fetch(args: argparse.Namespace) -> None:
     if len(candidates) > MAX_CANDIDATES:
         log("notice", f"{len(candidates)} candidates; admitting the {MAX_CANDIDATES} oldest in this run")
         candidates = candidates[:MAX_CANDIDATES]
-    state = {"candidates": candidates, "yanks": yank_files}
+    failures = failures[:MAX_FAILURES]
+    state = {"candidates": candidates, "failures": failures, "yanks": yank_files}
     (state_dir / "state.json").write_bytes(canonical_json(state))
     need = any(y["owner_file"] or y["operator_file"] for y in yank_files.values())
     write_output("need_trout", "true" if need else "false")
 
 
-def discover_package(index: Path, state_dir: Path, name: str, pkg: dict, nodes: dict) -> tuple[list[dict], dict | None]:
+def discover_package(index: Path, state_dir: Path, name: str, pkg: dict,
+                     nodes: dict) -> tuple[list[dict], dict | None, list[dict]]:
+    """(candidates, yank state, record download failures) of one package."""
     reachable = [r for r in pkg["repos"] if nodes.get(r) is not None]
     for r in pkg["repos"]:
         if r not in reachable:
             log("warning", f"{name}: repository {r} is not found or not public")
 
-    # Releases not yet listed, oldest first, with all three assets.
+    # Releases not yet listed, oldest first.
     releases: list[tuple[str, str, str, dict]] = []
     for repo in reachable:
         rel_nodes = ((nodes[repo].get("releases") or {}).get("nodes")) or []
@@ -625,59 +734,66 @@ def discover_package(index: Path, state_dir: Path, name: str, pkg: dict, nodes: 
         releases = []
 
     found: list[dict] = []
+    failures: list[dict] = []
     fetches = 0
     for created, tag, repo, rel in releases:
         if len(found) >= MAX_PER_PACKAGE or fetches >= MAX_RECORD_FETCHES_PER_PACKAGE:
             break
         version = tag[1:]
-        sizes = release_assets(((rel.get("releaseAssets") or {}).get("nodes")), name, version)
-        if sizes is None:
+        assets = release_assets(((rel.get("releaseAssets") or {}).get("nodes")), name, version)
+        if assets is None:
             continue
-        bad = [role for role, size in sizes.items() if size > LIMITS[role] or size <= 0]
+        key = assets["record"]["key"]
+        if key is None:
+            continue
+        # Rejected assets are skipped before any download and cost no fetch budget.
+        if already_rejected(index, name, version, asset=key):
+            continue
+        bad = [role for role, a in assets.items() if a["size"] > LIMITS[role] or a["size"] <= 0]
         if bad:
             log("warning", f"{name} {version} from {repo}: {', '.join(bad)} size out of bounds; skipped")
             continue
         fetches += 1
+        coords = {"name": name, "version": version, "tag": tag, "repository": repo, "record_asset": key}
         try:
             record = http_get(download_url(repo, tag, asset_names(name, version)["record"]), MAX_RECORD)
         except (Fatal, NotFound):
-            log("warning", f"{name} {version} from {repo}: cannot download the record; retried later")
+            log("warning", f"{name} {version} from {repo}: cannot download the record; counted as an error")
+            failures.append(coords)
             continue
         digest = hashlib.sha256(record).hexdigest()
-        if already_rejected(index, name, version, digest):
+        if already_rejected(index, name, version, digest=digest):
             continue
-        found.append({
-            "id": candidate_id(name, version, repo, digest),
-            "name": name,
-            "version": version,
-            "tag": tag,
-            "repository": repo,
-            "record_sha256": digest,
-            "created_at": created,
-        })
+        found.append({**coords, "id": candidate_id(name, version, repo, digest),
+                      "record_sha256": digest, "created_at": created})
 
     if not pkg["listed"]:
-        return found, None
+        return found, None, failures
     # Yank files: the operator's yanks/<name>.toml and the owner's .trout/yanks.toml from
     # the single reachable owner repository. Both are validated by trout later.
-    yanks = {"versions": pkg["versions"], "owner_file": None, "owner_state": "none", "operator_file": None}
+    yanks = {"versions": pkg["versions"], "owner_file": None, "owner_state": "none",
+             "operator_file": None, "blocked": blocked_yanks(index, name)}
     operator = index / "yanks" / f"{name}.toml"
     if operator.is_file() and not operator.is_symlink():
         yanks["operator_file"] = str(operator.resolve())
     if len(pkg["repos"]) == 1 and reachable == pkg["repos"]:
-        state, text = yank_blob(nodes[reachable[0]])
-        yanks["owner_state"] = state
+        state = yank_meta(nodes[reachable[0]])
         if state == "present":
-            path = state_dir / f"{name}.owner.toml"
-            path.write_text(text, encoding="utf-8")
-            yanks["owner_file"] = str(path)
-        elif state == "error":
+            text = fetch_yank_text(reachable[0])
+            if text is None:
+                state = "error"
+            else:
+                path = state_dir / f"{name}.owner.toml"
+                path.write_text(text, encoding="utf-8")
+                yanks["owner_file"] = str(path)
+        if state == "error":
             log("warning", f"{name}: .trout/yanks.toml is unreadable; owner yanks unchanged")
+        yanks["owner_state"] = state
     elif len(pkg["repos"]) > 1:
         log("warning", f"{name}: several owner repositories; owner yank requests are ignored")
     elif pkg["repos"]:
         log("warning", f"{name}: owner repository unreachable; owner yanks unchanged")
-    return found, yanks
+    return found, yanks, failures
 
 
 # ---------------------------------------------------------------------------
@@ -708,10 +824,23 @@ def trout_yanks(trout: str, path: str) -> dict[str, str] | None:
     return out
 
 
+def yank_state_key(y: dict) -> str:
+    """Identifies the yank request state of a package: both files and the owner state."""
+    def text(path):
+        return Path(path).read_text(encoding="utf-8") if path else None
+    doc = [y["owner_state"], text(y["owner_file"]), text(y["operator_file"])]
+    return hashlib.sha256(json.dumps(doc).encode("utf-8")).hexdigest()
+
+
 def yank_changes(name: str, y: dict, trout: str | None) -> list[dict]:
     """Changes that bring the version list to the requested state. Operator requests win
     and are never unyanked by the owner. Versions are unyanked only when the owner's file
-    was read (or is absent) from the single reachable owner repository."""
+    was read (or is absent) from the single reachable owner repository. Each change
+    carries the state key, which report uses to stop retrying refused changes."""
+    key = yank_state_key(y)
+    if y.get("blocked") == key:
+        log("notice", f"{name}: yank changes were refused {MAX_ERRORS} times; waiting for a new yanks file")
+        return []
     wanted: dict[str, str] = {}
     if y["operator_file"]:
         operator = trout_yanks(trout, y["operator_file"]) if trout else None
@@ -734,22 +863,26 @@ def yank_changes(name: str, y: dict, trout: str | None) -> list[dict]:
         current = versions.get(version)
         if current is None or (current["yanked"] and current["yank_reason"] == reason):
             continue
-        out.append({"kind": "yank", "name": name, "version": version, "reason": reason})
+        out.append({"kind": "yank", "name": name, "version": version, "reason": reason, "key": key})
     if owner_read:
         for version, current in sorted(versions.items()):
             if current["yanked"] and version not in wanted:
-                out.append({"kind": "unyank", "name": name, "version": version})
+                out.append({"kind": "unyank", "name": name, "version": version, "key": key})
     if len(out) > MAX_YANKS_PER_PACKAGE:
         log("notice", f"{name}: {len(out)} yank changes; applying {MAX_YANKS_PER_PACKAGE} in this run")
         out = out[:MAX_YANKS_PER_PACKAGE]
     return out
 
 
+CANDIDATE_FIELDS = ("id", "name", "version", "tag", "repository", "record_sha256", "record_asset")
+FAILURE_FIELDS = ("name", "version", "tag", "repository", "record_asset")
+
+
 def cmd_discover_plan(args: argparse.Namespace) -> None:
     state = loads(Path(args.state, "state.json").read_bytes())
     trout = args.trout or None
-    candidates = [{k: c[k] for k in ("id", "name", "version", "tag", "repository", "record_sha256")}
-                  for c in state["candidates"]]
+    candidates = [{k: c[k] for k in CANDIDATE_FIELDS} for c in state["candidates"]]
+    failures = [{k: f[k] for k in FAILURE_FIELDS} for f in state["failures"]]
     yanks: list[dict] = []
     for name, y in sorted(state["yanks"].items()):
         try:
@@ -762,7 +895,7 @@ def cmd_discover_plan(args: argparse.Namespace) -> None:
             log("notice", "yank change limit for this run reached; the rest follow in later runs")
             break
         yanks.extend(changes[:room])
-    plan = validate_plan({"candidates": candidates, "yanks": yanks})
+    plan = validate_plan({"candidates": candidates, "failures": failures, "yanks": yanks})
     data = canonical_json(plan)
     if len(data) > MAX_PLAN:
         raise Fatal("the plan is larger than its size limit")
@@ -770,29 +903,39 @@ def cmd_discover_plan(args: argparse.Namespace) -> None:
     write_output("plan_sha256", hashlib.sha256(data).hexdigest())
     write_output("count", str(len(candidates)))
     write_output("yank_count", str(len(yanks)))
+    write_output("failure_count", str(len(failures)))
     write_output("matrix", json.dumps({"include": candidates}, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
     for c in candidates:
         print(f"candidate {c['id']}")
+    for f in failures:
+        print(f"download failure {f['name']} {f['version']} {f['repository']}")
     for y in yanks:
         print(f"{y['kind']} {y['name']} {y['version']}")
 
 
+def valid_coordinates(c: dict) -> bool:
+    return (
+        valid_name(c.get("name"))
+        and valid_version(c.get("version"))
+        and c.get("tag") == f"v{c['version']}"
+        and valid_repository(c.get("repository"))
+        and valid_asset_key(c.get("record_asset"))
+    )
+
+
 def validate_plan(plan: object) -> dict:
-    if not isinstance(plan, dict) or set(plan) != {"candidates", "yanks"}:
+    if not isinstance(plan, dict) or set(plan) != {"candidates", "failures", "yanks"}:
         raise Fatal("invalid plan")
-    cands, yanks = plan["candidates"], plan["yanks"]
-    if (not isinstance(cands, list) or not isinstance(yanks, list)
-            or len(cands) > MAX_CANDIDATES or len(yanks) > MAX_YANKS_PER_RUN):
+    cands, failures, yanks = plan["candidates"], plan["failures"], plan["yanks"]
+    if (not isinstance(cands, list) or not isinstance(yanks, list) or not isinstance(failures, list)
+            or len(cands) > MAX_CANDIDATES or len(yanks) > MAX_YANKS_PER_RUN or len(failures) > MAX_FAILURES):
         raise Fatal("invalid plan")
     seen = set()
     for c in cands:
         ok = (
             isinstance(c, dict)
-            and set(c) == {"id", "name", "version", "tag", "repository", "record_sha256"}
-            and valid_name(c["name"])
-            and valid_version(c["version"])
-            and c["tag"] == f"v{c['version']}"
-            and valid_repository(c["repository"])
+            and set(c) == set(CANDIDATE_FIELDS)
+            and valid_coordinates(c)
             and valid_sha256(c["record_sha256"])
             and c["id"] == candidate_id(c["name"], c["version"], c["repository"], c["record_sha256"])
         )
@@ -800,17 +943,35 @@ def validate_plan(plan: object) -> dict:
             raise Fatal("invalid candidate in plan")
         seen.add(c["id"])
         seen.add((c["name"], c["version"]))
+    for f in failures:
+        if not isinstance(f, dict) or set(f) != set(FAILURE_FIELDS) or not valid_coordinates(f):
+            raise Fatal("invalid download failure in plan")
     for y in yanks:
-        ok = isinstance(y, dict) and valid_name(y.get("name")) and valid_version(y.get("version"))
+        ok = (isinstance(y, dict) and valid_name(y.get("name")) and valid_version(y.get("version"))
+              and valid_sha256(y.get("key")))
         if ok and y.get("kind") == "yank":
-            ok = set(y) == {"kind", "name", "version", "reason"} and valid_text(y["reason"])
+            ok = set(y) == {"kind", "name", "version", "reason", "key"} and valid_text(y["reason"])
         elif ok and y.get("kind") == "unyank":
-            ok = set(y) == {"kind", "name", "version"}
+            ok = set(y) == {"kind", "name", "version", "key"}
         else:
             ok = False
         if not ok:
             raise Fatal("invalid yank in plan")
     return plan
+
+
+def read_plan(path: str, digest: str) -> dict:
+    """The plan artifact, checked against the digest discover reported."""
+    p = Path(path)
+    if p.is_symlink() or not p.is_file() or p.stat().st_size > MAX_PLAN:
+        raise Fatal("the plan artifact is missing or too large")
+    data = p.read_bytes()
+    if not valid_sha256(digest) or hashlib.sha256(data).hexdigest() != digest:
+        raise Fatal("the plan artifact differs from what discover wrote")
+    try:
+        return validate_plan(loads(data))
+    except ValueError:
+        raise Fatal("the plan is not valid JSON") from None
 
 
 # ---------------------------------------------------------------------------
@@ -851,23 +1012,34 @@ def cmd_fetch(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 
+RELEASE_RESULT = {"kind", "name", "version", "tag", "repository", "record_sha256", "record_asset", "outcome"}
+YANK_RESULT = {"kind", "name", "key", "outcome"}
+
+
 def validate_results(results: object) -> list[dict]:
-    if not isinstance(results, list) or len(results) > MAX_CANDIDATES:
+    if not isinstance(results, list) or len(results) > MAX_CANDIDATES + MAX_YANKS_PER_RUN:
         raise Fatal("invalid results")
     for r in results:
-        ok = (
-            isinstance(r, dict)
-            and set(r) == {"name", "version", "tag", "repository", "record_sha256", "outcome"}
-            and valid_name(r["name"])
-            and valid_version(r["version"])
-            and r["tag"] == f"v{r['version']}"
-            and valid_repository(r["repository"])
-            and valid_sha256(r["record_sha256"])
-            and r["outcome"] in OUTCOMES
-        )
+        if isinstance(r, dict) and r.get("kind") == "release":
+            ok = (set(r) == RELEASE_RESULT and valid_coordinates(r)
+                  and valid_sha256(r["record_sha256"]) and r["outcome"] in OUTCOMES)
+        elif isinstance(r, dict) and r.get("kind") == "yanks":
+            ok = (set(r) == YANK_RESULT and valid_name(r["name"]) and valid_sha256(r["key"])
+                  and r["outcome"] in {"applied", "error"})
+        else:
+            ok = False
         if not ok:
             raise Fatal("invalid result entry")
     return results
+
+
+def count_error(path: Path, key: str) -> int:
+    """Adds one error for `key` in `path` (resetting when the key changed); the new count."""
+    doc = read_doc(path)
+    count = doc["errors"] + 1 if doc.get("key") == key and isinstance(doc.get("errors"), int) else 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(canonical_json({"key": key, "errors": count}))
+    return count
 
 
 def cmd_report(args: argparse.Namespace) -> None:
@@ -875,43 +1047,28 @@ def cmd_report(args: argparse.Namespace) -> None:
     run_url = args.run_url
     if RUN_URL_RE.fullmatch(run_url) is None:
         raise Fatal("invalid run URL")
+    plan = read_plan(args.plan, args.plan_sha256)
     try:
         results = validate_results(loads(os.environ.get("RESULTS", "") or "[]"))
     except ValueError:
         raise Fatal("RESULTS is not valid JSON") from None
     when = format_time(now_epoch(args.now))
+
+    # Releases: admission results, plus record downloads that failed in discover.
+    releases = [r for r in results if r["kind"] == "release"]
+    releases += [{**f, "kind": "release", "record_sha256": None, "outcome": "error"} for f in plan["failures"]]
     lines = []
-    for r in results:
-        stage = None
+    for r in releases:
         errors_file = errors_path(index, r["name"], r["version"])
         if r["outcome"] == "listed":
             errors_file.unlink(missing_ok=True)
             continue
-        if r["outcome"] == "error":
-            count = 1
-            try:
-                doc = loads(errors_file.read_text(encoding="utf-8"))
-                if isinstance(doc, dict) and doc.get("record_sha256") == r["record_sha256"] \
-                        and isinstance(doc.get("errors"), int):
-                    count = doc["errors"] + 1
-            except (OSError, ValueError):
-                pass
-            if count < MAX_ERRORS:
-                errors_file.parent.mkdir(parents=True, exist_ok=True)
-                errors_file.write_bytes(canonical_json({"record_sha256": r["record_sha256"], "errors": count}))
-                continue
+        if r["outcome"] == "error" and count_error(errors_file, r["record_asset"]) < MAX_ERRORS:
+            continue
         stage = STAGES[r["outcome"]]
         errors_file.unlink(missing_ok=True)
-        doc = {
-            "name": r["name"],
-            "version": r["version"],
-            "tag": r["tag"],
-            "repository": r["repository"],
-            "record_sha256": r["record_sha256"],
-            "stage": stage,
-            "rejected_at": when,
-            "run_url": run_url,
-        }
+        doc = {k: r[k] for k in ("name", "version", "tag", "repository", "record_sha256", "record_asset")}
+        doc.update({"stage": stage, "rejected_at": when, "run_url": run_url})
         path = rejection_path(index, r["name"], r["version"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(canonical_json(doc))
@@ -919,12 +1076,30 @@ def cmd_report(args: argparse.Namespace) -> None:
         what = {
             "static": "static admission (signature, authorization, fmt, check, verify, record comparison)",
             "test": "tests (`trout test`)",
-            "errors": f"admission {MAX_ERRORS} times without a result (downloads, runner or apply errors)",
+            "errors": f"admission {MAX_ERRORS} times without a result (downloads, timeouts, runner or apply errors)",
         }[stage]
+        digest = f"`sha256:{r['record_sha256'][:16]}…`" if r["record_sha256"] else "not downloadable"
         lines.append(
             f"- @{owner}: `{r['name']}` `{r['version']}` from `{r['repository']}` (tag `{r['tag']}`, "
-            f"record `sha256:{r['record_sha256'][:16]}…`) failed {what}."
+            f"record {digest}) failed {what}."
         )
+
+    # Yanks: one result per package and run; refused changes count against the yank state.
+    yank_outcome: dict[str, tuple[str, str]] = {}
+    for r in results:
+        if r["kind"] == "yanks":
+            prev = yank_outcome.get(r["name"])
+            failed = r["outcome"] == "error" or (prev is not None and prev[1] == "error")
+            yank_outcome[r["name"]] = (r["key"], "error" if failed else "applied")
+    for name, (key, outcome) in sorted(yank_outcome.items()):
+        path = yank_errors_path(index, name)
+        if outcome == "applied":
+            path.unlink(missing_ok=True)
+        elif count_error(path, key) == MAX_ERRORS:
+            lines.append(
+                f"- `{name}`: yank changes were refused {MAX_ERRORS} times; intake stops retrying "
+                "until the yanks file changes."
+            )
     body = ""
     if lines:
         body = (
@@ -1001,14 +1176,56 @@ def cmd_parse_issue(_args: argparse.Namespace) -> None:
         write_output(key, value)
 
 
+AUTHORS_FILE = ".authors"  # not *.json: trout reads every registrations/*.json as a claim
+AUTHOR_ID_RE = re.compile(r"[1-9][0-9]{0,19}")
+
+
+def load_authors(index: Path) -> dict[str, int]:
+    """registrations/.authors: claim name -> numeric GitHub user id of the issue author.
+    Entries whose claim file is gone (listed or expired) are dropped."""
+    path = index / "registrations" / AUTHORS_FILE
+    if not path.exists():
+        return {}
+    try:
+        doc = loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise Fatal(f"registrations/{AUTHORS_FILE} is unreadable") from None
+    if not isinstance(doc, dict) or not all(
+        valid_name(k) and isinstance(v, int) and not isinstance(v, bool) and v > 0 for k, v in doc.items()
+    ):
+        raise Fatal(f"registrations/{AUTHORS_FILE} is malformed")
+    return {k: v for k, v in doc.items() if (index / "registrations" / f"{k}.json").is_file()}
+
+
+def author_id(text: str) -> int:
+    if AUTHOR_ID_RE.fullmatch(text or "") is None:
+        raise Fatal("invalid author id")
+    return int(text)
+
+
 def cmd_pending_claims(args: argparse.Namespace) -> None:
-    """Prints how many pending claims name a repository of `--owner` (case-insensitive)."""
-    owner = args.owner.lower()
-    count = sum(
-        1 for reg in pending_registrations(Path(args.index)).values()
-        if reg["repository"].split("/")[0].lower() == owner
-    )
-    print(count)
+    """Prints how many pending claims the issue author `--author-id` made."""
+    user = author_id(args.author_id)
+    print(sum(1 for v in load_authors(Path(args.index)).values() if v == user))
+
+
+def cmd_record_author(args: argparse.Namespace) -> None:
+    """Records the author of claim `--name` (whose claim file must exist) and prunes stale
+    entries. Run in the same commit as the claim."""
+    index = Path(args.index)
+    if not valid_name(args.name) or not (index / "registrations" / f"{args.name}.json").is_file():
+        raise Fatal("the claim file is missing")
+    authors = load_authors(index)
+    authors[args.name] = author_id(args.author_id)
+    (index / "registrations" / AUTHORS_FILE).write_bytes(canonical_json(authors))
+
+
+def cmd_prune_authors(args: argparse.Namespace) -> None:
+    """Drops entries of claims that were listed or expired."""
+    index = Path(args.index)
+    path = index / "registrations" / AUTHORS_FILE
+    if path.exists():
+        path.write_bytes(canonical_json(load_authors(index)))
 
 
 def cmd_sanitize(_args: argparse.Namespace) -> None:
@@ -1043,6 +1260,8 @@ def main(argv: list[str]) -> int:
     r.add_argument("--index", required=True)
     r.add_argument("--run-url", required=True)
     r.add_argument("--comment", required=True)
+    r.add_argument("--plan", required=True)
+    r.add_argument("--plan-sha256", required=True)
     r.add_argument("--now")
     r.set_defaults(func=cmd_report)
 
@@ -1051,8 +1270,18 @@ def main(argv: list[str]) -> int:
 
     pc = sub.add_parser("pending-claims")
     pc.add_argument("--index", required=True)
-    pc.add_argument("--owner", required=True)
+    pc.add_argument("--author-id", required=True)
     pc.set_defaults(func=cmd_pending_claims)
+
+    ra = sub.add_parser("record-author")
+    ra.add_argument("--index", required=True)
+    ra.add_argument("--name", required=True)
+    ra.add_argument("--author-id", required=True)
+    ra.set_defaults(func=cmd_record_author)
+
+    pa = sub.add_parser("prune-authors")
+    pa.add_argument("--index", required=True)
+    pa.set_defaults(func=cmd_prune_authors)
 
     s = sub.add_parser("sanitize")
     s.set_defaults(func=cmd_sanitize)

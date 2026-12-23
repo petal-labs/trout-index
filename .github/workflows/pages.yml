@@ -1,10 +1,14 @@
 # Deploys feed/ (plus toolchain.txt) to GitHub Pages.
 #
-# Runs on human pushes to main that touch the feed or the toolchain pin, on dispatch, and
-# when intake.yml or refresh.yml call it after pushing (pushes made with GITHUB_TOKEN do
-# not trigger workflows). Both jobs run no code from the checked-out tree: the guard is
-# inline, and the deploy job only copies files. The guard also checks that the toolchain
-# pin this deploy publishes is a petal-labs/trout commit on main or a tag.
+# Runs on human pushes to main that touch the feed or the toolchain pin, and on
+# workflow_dispatch with a commit sha: intake.yml and refresh.yml dispatch it after they
+# push (pushes made with GITHUB_TOKEN do not trigger workflows, dispatches do). It is
+# never called inside an intake run: package code ran there and could reach that run's
+# artifact token, so it could swap the site artifact between upload and deploy. A
+# dispatched run executes no package code. Both jobs run no code from the checked-out
+# tree: the guard is inline, and the deploy job only copies files. The guard also checks
+# that the toolchain pin this deploy publishes is a petal-labs/trout commit on main or a
+# tag.
 name: Pages
 
 on:
@@ -14,12 +18,11 @@ on:
       - 'feed/**'
       - toolchain.txt
   workflow_dispatch:
-  workflow_call:
     inputs:
-      ref:
-        description: Commit to deploy.
+      sha:
+        description: Commit on main to deploy (full SHA). Empty deploys the head of main.
         type: string
-        required: true
+        required: false
 
 permissions: {}
 
@@ -44,10 +47,10 @@ jobs:
       - name: Choose the commit
         id: ref
         env:
-          INPUT_REF: ${{ inputs.ref }}
+          INPUT_SHA: ${{ inputs.sha }}
           EVENT_SHA: ${{ github.sha }}
         run: |
-          ref=${INPUT_REF:-$EVENT_SHA}
+          ref=${INPUT_SHA:-$EVENT_SHA}
           if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::the commit to deploy must be a full SHA"
             exit 1
@@ -109,19 +112,24 @@ jobs:
 
           guard_range=("$guard_sha")
           if [[ -n "$guard_baseline" ]]; then
-            git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
-              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+            guard_chain=$(git rev-list --first-parent "$guard_sha") \
+              || guard_fail "cannot list the first-parent history of $guard_sha"
+            grep -qxF -- "$guard_baseline" <<<"$guard_chain" \
+              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not on the first-parent history of $guard_sha"
             guard_range=("^$guard_baseline" "$guard_sha")
           fi
 
-          guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
-            || guard_fail "cannot list the commits that touch protected paths"
+          # Commits verified as pull request merges, and the commits of those pull requests.
+          guard_verified=""
+          guard_covered=""
 
           guard_check_commit() {
             local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
-            local login state commit tree out p want got
+            local login state commit tree out p want got second
             parent=$(git rev-parse --verify --quiet "$c^1") \
               || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+            ! git rev-parse --verify --quiet "$c^3" >/dev/null \
+              || guard_fail "commit $c has more than two parents"
 
             codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
               || guard_fail "CODEOWNERS is missing before commit $c"
@@ -140,7 +148,7 @@ jobs:
               [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
               | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
             [[ -n "$pr" ]] \
-              || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+              || guard_fail "commit $c (a merge or a protected change) is not the merge of a pull request into $guard_branch"
 
             number=$(jq -r '.number' <<<"$pr")
             author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
@@ -181,6 +189,13 @@ jobs:
               [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
                 || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
             fi
+            # A merge commit merges exactly the approved head into the branch.
+            if second=$(git rev-parse --verify --quiet "$c^2"); then
+              [[ "$second" == "$head" ]] \
+                || guard_fail "merge commit $c does not merge the head of pull request #$number as its second parent"
+              guard_covered+=$(git rev-list "^$parent" "$head")$'\n' \
+                || guard_fail "cannot list the commits of pull request #$number"
+            fi
             out=$(git merge-tree --write-tree "$parent" "$head") \
               || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
             tree=${out%%$'\n'*}
@@ -190,16 +205,37 @@ jobs:
               [[ "$want" == "$got" ]] \
                 || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
             done
+            guard_verified+="$c"$'\n'
             echo "guard: $c is pull request #$number, $approved"
           }
 
+          guard_first=$(git rev-list --first-parent --parents "${guard_range[@]}") \
+            || guard_fail "cannot list the first-parent history"
           guard_count=0
-          for guard_c in $guard_commits; do
+          while read -r guard_c guard_p1 guard_more; do
+            [[ -n "$guard_c" ]] || continue
             [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
-            guard_check_commit "$guard_c" </dev/null
+            if [[ -n "$guard_more" || -z "$guard_p1" ]]; then
+              # A merge, or the root commit (which fails: it has no pull request).
+              guard_check_commit "$guard_c" </dev/null
+            elif ! git diff --quiet "$guard_p1" "$guard_c" -- "${guard_protected[@]}" </dev/null; then
+              guard_check_commit "$guard_c" </dev/null
+            else
+              continue
+            fi
             guard_count=$((guard_count + 1))
+          done <<<"$guard_first"
+
+          # Every protected change in the whole history after the baseline, through any parent,
+          # belongs to a verified commit or to a verified pull request.
+          guard_touching=$(git rev-list --full-history "${guard_range[@]}" -- "${guard_protected[@]}") \
+            || guard_fail "cannot list the commits that touch protected paths"
+          for guard_c in $guard_touching; do
+            [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+            grep -qxF -- "$guard_c" <<<"$guard_verified$guard_covered" \
+              || guard_fail "commit $guard_c changes protected paths outside a verified pull request"
           done
-          echo "guard: $guard_count protected change(s) after the baseline verified"
+          echo "guard: $guard_count merge(s) or protected change(s) after the baseline verified"
 
           guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
           guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
@@ -263,9 +299,7 @@ jobs:
           # Lets refresh.yml tell whether the deployed site is behind main.
           echo "$SHA" > "$site/deployed-commit.txt"
 
-      # The artifact name includes the deployed commit. When intake calls this workflow,
-      # admit-test jobs in the same run have run package code with an artifact upload token;
-      # they cannot know this name in advance, so they cannot pre-empt the site artifact.
+      # This run executed no package code, so no other job holds this run's artifact token.
       - name: Upload the site
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

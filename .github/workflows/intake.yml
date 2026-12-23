@@ -13,8 +13,11 @@
 #                 the jobs API, files downloaded again from the publisher's release, then
 #                 `trout registry apply` once per change in the one step that holds
 #                 TROUT_INDEX_KEY.
-#   deploy        Pages through pages.yml (guarded again there).
-#   report        records rejections and repeated errors, comments on "Admission failures".
+#   pages         dispatches pages.yml for the pushed commit. Pages never deploys in this
+#                 run: admit-test ran package code here, which could reach this run's
+#                 artifact token and swap the site artifact. pages.yml guards again.
+#   report        records rejections and repeated errors (releases, record downloads,
+#                 yank changes), comments on "Admission failures".
 #
 # No cache is used anywhere: admit-test runs package code on the default branch.
 name: Intake
@@ -47,6 +50,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
       yank_count: ${{ steps.plan.outputs.yank_count }}
+      failure_count: ${{ steps.plan.outputs.failure_count }}
     steps:
       - name: Check out trout-index
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,7 +184,8 @@ jobs:
             --dest "$RUNNER_TEMP/candidate"
 
       # Package code runs from here on. Must stay the last step and keep this name: apply
-      # reads its conclusion; a failure or a timeout of this step is a test rejection.
+      # reads its conclusion. A failure is a test rejection; a timeout (cancelled) is an
+      # error, retried and rejected only after 3 errors.
       - name: Run the test gate
         timeout-minutes: 90
         env:
@@ -265,19 +270,24 @@ jobs:
 
           guard_range=("$guard_sha")
           if [[ -n "$guard_baseline" ]]; then
-            git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
-              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+            guard_chain=$(git rev-list --first-parent "$guard_sha") \
+              || guard_fail "cannot list the first-parent history of $guard_sha"
+            grep -qxF -- "$guard_baseline" <<<"$guard_chain" \
+              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not on the first-parent history of $guard_sha"
             guard_range=("^$guard_baseline" "$guard_sha")
           fi
 
-          guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
-            || guard_fail "cannot list the commits that touch protected paths"
+          # Commits verified as pull request merges, and the commits of those pull requests.
+          guard_verified=""
+          guard_covered=""
 
           guard_check_commit() {
             local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
-            local login state commit tree out p want got
+            local login state commit tree out p want got second
             parent=$(git rev-parse --verify --quiet "$c^1") \
               || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+            ! git rev-parse --verify --quiet "$c^3" >/dev/null \
+              || guard_fail "commit $c has more than two parents"
 
             codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
               || guard_fail "CODEOWNERS is missing before commit $c"
@@ -296,7 +306,7 @@ jobs:
               [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
               | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
             [[ -n "$pr" ]] \
-              || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+              || guard_fail "commit $c (a merge or a protected change) is not the merge of a pull request into $guard_branch"
 
             number=$(jq -r '.number' <<<"$pr")
             author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
@@ -337,6 +347,13 @@ jobs:
               [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
                 || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
             fi
+            # A merge commit merges exactly the approved head into the branch.
+            if second=$(git rev-parse --verify --quiet "$c^2"); then
+              [[ "$second" == "$head" ]] \
+                || guard_fail "merge commit $c does not merge the head of pull request #$number as its second parent"
+              guard_covered+=$(git rev-list "^$parent" "$head")$'\n' \
+                || guard_fail "cannot list the commits of pull request #$number"
+            fi
             out=$(git merge-tree --write-tree "$parent" "$head") \
               || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
             tree=${out%%$'\n'*}
@@ -346,16 +363,37 @@ jobs:
               [[ "$want" == "$got" ]] \
                 || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
             done
+            guard_verified+="$c"$'\n'
             echo "guard: $c is pull request #$number, $approved"
           }
 
+          guard_first=$(git rev-list --first-parent --parents "${guard_range[@]}") \
+            || guard_fail "cannot list the first-parent history"
           guard_count=0
-          for guard_c in $guard_commits; do
+          while read -r guard_c guard_p1 guard_more; do
+            [[ -n "$guard_c" ]] || continue
             [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
-            guard_check_commit "$guard_c" </dev/null
+            if [[ -n "$guard_more" || -z "$guard_p1" ]]; then
+              # A merge, or the root commit (which fails: it has no pull request).
+              guard_check_commit "$guard_c" </dev/null
+            elif ! git diff --quiet "$guard_p1" "$guard_c" -- "${guard_protected[@]}" </dev/null; then
+              guard_check_commit "$guard_c" </dev/null
+            else
+              continue
+            fi
             guard_count=$((guard_count + 1))
+          done <<<"$guard_first"
+
+          # Every protected change in the whole history after the baseline, through any parent,
+          # belongs to a verified commit or to a verified pull request.
+          guard_touching=$(git rev-list --full-history "${guard_range[@]}" -- "${guard_protected[@]}") \
+            || guard_fail "cannot list the commits that touch protected paths"
+          for guard_c in $guard_touching; do
+            [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+            grep -qxF -- "$guard_c" <<<"$guard_verified$guard_covered" \
+              || guard_fail "commit $guard_c changes protected paths outside a verified pull request"
           done
-          echo "guard: $guard_count protected change(s) after the baseline verified"
+          echo "guard: $guard_count merge(s) or protected change(s) after the baseline verified"
 
           guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
           guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
@@ -441,15 +479,15 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
             > "$work/jobs.raw"
           jq -s '[.[].jobs[]]' "$work/jobs.raw" > "$work/jobs.json"
-          # passed | failed (the named final step failed, or timed out) | error (anything else)
+          # passed | failed (the named final step failed) | error (anything else, including a
+          # cancelled step: timeouts are errors, never immediate rejections)
           leg() {
             jq -r --arg n "$1" --arg s "$2" '
               [.[] | select(.name == $n)] as $m
               | if ($m | length) != 1 or $m[0].status != "completed" then "error"
                 elif $m[0].conclusion == "success" then "passed"
                 else ([$m[0].steps[]? | select(.name == $s)] as $st
-                  | if ($st | length) == 1 and ($st[0].conclusion == "failure"
-                        or ($st[0].conclusion == "cancelled" and $m[0].conclusion == "failure"))
+                  | if ($st | length) == 1 and $st[0].conclusion == "failure" and $m[0].conclusion == "failure"
                     then "failed" else "error" end)
                 end' "$work/jobs.json"
           }
@@ -466,12 +504,15 @@ jobs:
             repo=$(jq -r '.repository' <<<"$c")
             sha=$(jq -r '.record_sha256' <<<"$c")
             id=$(jq -r '.id' <<<"$c")
+            asset=$(jq -r '.record_asset' <<<"$c")
             semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
             [[ "$name" =~ ^[a-z][a-z0-9-]{0,63}$ && "$name" != *- && "$name" != *--* ]] || fail "invalid name in plan"
             [[ "$version" =~ $semver && "$tag" == "v$version" ]] || fail "invalid version in plan"
             [[ "$repo" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || fail "invalid repository in plan"
             [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid record digest in plan"
             [[ "$id" == "$name@$version $repo $sha" ]] || fail "invalid candidate id in plan"
+            [[ "$asset" =~ ^[A-Za-z0-9_=-]{1,200}@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+              || fail "invalid record asset in plan"
 
             static=$(leg "static $id" "Run the static gate")
             tested=$(leg "test $id" "Run the test gate")
@@ -485,10 +526,10 @@ jobs:
             else
               dir="$work/c$i"
               mkdir -p "$dir"
-              for asset in "$name-$version.record.json:1048576" "$name-$version.sigstore.json:1048576" \
-                           "$name-$version.tar:67108864"; do
-                file=${asset%:*}
-                limit=${asset##*:}
+              for spec in "$name-$version.record.json:1048576" "$name-$version.sigstore.json:1048576" \
+                          "$name-$version.tar:67108864"; do
+                file=${spec%:*}
+                limit=${spec##*:}
                 if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
                     --max-filesize "$limit" --max-time 600 --retry 2 -o "$dir/$file" \
                     "https://github.com/$repo/releases/download/$tag/$file" \
@@ -515,8 +556,9 @@ jobs:
             fi
             echo "candidate $id: static $static, test $tested, $outcome"
             jq -cn --arg n "$name" --arg v "$version" --arg t "$tag" --arg r "$repo" --arg s "$sha" \
-              --arg o "$outcome" --arg l "c$i" \
-              '{label: $l, name: $n, version: $v, tag: $t, repository: $r, record_sha256: $s, outcome: $o}' \
+              --arg a "$asset" --arg o "$outcome" --arg l "c$i" \
+              '{label: $l, kind: "release", name: $n, version: $v, tag: $t, repository: $r,
+                record_sha256: $s, record_asset: $a, outcome: $o}' \
               >> "$work/results.jsonl"
           done
 
@@ -524,14 +566,19 @@ jobs:
           [[ "$count" =~ ^[0-9]+$ && "$count" -le 50 ]] || fail "invalid yank count"
           for ((j = 0; j < count; j++)); do
             y=$(jq -c ".yanks[$j]" "$plan")
-            jq -e '(.kind == "yank" and (keys == ["kind","name","reason","version"]) and (.reason | type == "string"))
-                   or (.kind == "unyank" and (keys == ["kind","name","version"]))' <<<"$y" >/dev/null \
+            jq -e '(.kind == "yank" and (keys == ["key","kind","name","reason","version"]) and (.reason | type == "string"))
+                   or (.kind == "unyank" and (keys == ["key","kind","name","version"]))' <<<"$y" >/dev/null \
               || fail "invalid yank in plan"
             name=$(jq -r '.name' <<<"$y")
+            key=$(jq -r '.key' <<<"$y")
             [[ "$name" =~ ^[a-z][a-z0-9-]{0,63}$ ]] || fail "invalid yank name in plan"
+            [[ "$key" =~ ^[0-9a-f]{64}$ ]] || fail "invalid yank key in plan"
             mkdir -p "$work/y$j"
-            jq -cS '[.]' <<<"$y" > "$work/y$j/changes.json"
+            # The key is ours, not part of the change format.
+            jq -cS '[del(.key)]' <<<"$y" > "$work/y$j/changes.json"
             echo "y$j $work/y$j/changes.json" >> "$work/changes.list"
+            jq -cn --arg n "$name" --arg k "$key" --arg l "y$j" \
+              '{label: $l, kind: "yanks", name: $n, key: $k, outcome: "pending"}' >> "$work/results.jsonl"
           done
           echo "change_count=$(wc -l < "$work/changes.list" | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
@@ -568,9 +615,10 @@ jobs:
           touch "$status"
           results=$(jq -cs --rawfile st "$status" '
             ($st | split("\n") | map(select(. != "") | split(" ") | {key: .[0], value: .[1]}) | from_entries) as $s
-            | map(.outcome = (if .outcome == "pending" then
-                                (if $s[.label] == "applied" then "listed" else "error" end)
-                              else .outcome end)
+            | map(.outcome = (if .outcome != "pending" then .outcome
+                              elif $s[.label] != "applied" then "error"
+                              elif .kind == "release" then "listed"
+                              else "applied" end)
                   | del(.label))' "$RUNNER_TEMP/apply/results.jsonl")
           echo "results=$results" >> "$GITHUB_OUTPUT"
           echo "$results" | jq .
@@ -675,23 +723,31 @@ jobs:
           fi
           # END INLINE PUSH
 
-  deploy:
-    name: Deploy
+  # A separate job: only it can dispatch workflows. pages.yml runs as its own run, where no
+  # package code ever executed, guards the commit again, and deploys it.
+  pages:
+    name: Request the Pages deploy
     needs: apply
     if: always() && needs.apply.result == 'success' && needs.apply.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-      pull-requests: read
-    uses: ./.github/workflows/pages.yml
-    with:
-      ref: ${{ needs.apply.outputs.sha }}
+      actions: write
+    steps:
+      - name: Dispatch pages.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.apply.outputs.sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid commit"; exit 1; }
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f "sha=$SHA"
 
   report:
     name: Report
     needs: [discover, apply]
-    if: always() && github.ref == 'refs/heads/main' && needs.discover.result == 'success' && needs.apply.result != 'skipped'
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.discover.result == 'success'
+      && (needs.apply.result != 'skipped' || needs.discover.outputs.failure_count != '0')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -709,11 +765,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Download the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+
       - name: Record rejections and repeated errors
         env:
           RESULTS: ${{ needs.apply.outputs.results }}
+          PLAN_SHA256: ${{ needs.discover.outputs.plan_sha256 }}
         run: |
           python3 -I index/ci/intake.py report --index index --run-url "$RUN_URL" \
+            --plan "$RUNNER_TEMP/plan/plan.json" --plan-sha256 "$PLAN_SHA256" \
             --comment "$RUNNER_TEMP/comment.md"
 
       - name: Commit the records
@@ -746,7 +810,7 @@ jobs:
                  | split("\n")[0]] | last // ""' "$RUNNER_TEMP/comments.json")
           # Each state change is its own comment, so the first line identifies it.
           state="$RUNNER_TEMP/state.md"
-          if [[ "$APPLY_RESULT" != "success" && "$last" != "### Apply failed" ]]; then
+          if [[ ("$APPLY_RESULT" == "failure" || "$APPLY_RESULT" == "cancelled") && "$last" != "### Apply failed" ]]; then
             {
               echo "### Apply failed"
               echo

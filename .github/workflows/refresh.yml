@@ -64,6 +64,11 @@ jobs:
             git rm --quiet -- "registrations/$name.json"
             echo "expired registrations/$name.json"
           done
+          # Drop the author entries of expired and listed claims.
+          python3 -I ci/intake.py prune-authors --index .
+          if [[ -f registrations/.authors ]]; then
+            git add -- registrations/.authors
+          fi
 
       - name: Commit and push
         working-directory: index
@@ -137,19 +142,24 @@ jobs:
 
           guard_range=("$guard_sha")
           if [[ -n "$guard_baseline" ]]; then
-            git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
-              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+            guard_chain=$(git rev-list --first-parent "$guard_sha") \
+              || guard_fail "cannot list the first-parent history of $guard_sha"
+            grep -qxF -- "$guard_baseline" <<<"$guard_chain" \
+              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not on the first-parent history of $guard_sha"
             guard_range=("^$guard_baseline" "$guard_sha")
           fi
 
-          guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
-            || guard_fail "cannot list the commits that touch protected paths"
+          # Commits verified as pull request merges, and the commits of those pull requests.
+          guard_verified=""
+          guard_covered=""
 
           guard_check_commit() {
             local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
-            local login state commit tree out p want got
+            local login state commit tree out p want got second
             parent=$(git rev-parse --verify --quiet "$c^1") \
               || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+            ! git rev-parse --verify --quiet "$c^3" >/dev/null \
+              || guard_fail "commit $c has more than two parents"
 
             codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
               || guard_fail "CODEOWNERS is missing before commit $c"
@@ -168,7 +178,7 @@ jobs:
               [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
               | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
             [[ -n "$pr" ]] \
-              || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+              || guard_fail "commit $c (a merge or a protected change) is not the merge of a pull request into $guard_branch"
 
             number=$(jq -r '.number' <<<"$pr")
             author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
@@ -209,6 +219,13 @@ jobs:
               [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
                 || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
             fi
+            # A merge commit merges exactly the approved head into the branch.
+            if second=$(git rev-parse --verify --quiet "$c^2"); then
+              [[ "$second" == "$head" ]] \
+                || guard_fail "merge commit $c does not merge the head of pull request #$number as its second parent"
+              guard_covered+=$(git rev-list "^$parent" "$head")$'\n' \
+                || guard_fail "cannot list the commits of pull request #$number"
+            fi
             out=$(git merge-tree --write-tree "$parent" "$head") \
               || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
             tree=${out%%$'\n'*}
@@ -218,16 +235,37 @@ jobs:
               [[ "$want" == "$got" ]] \
                 || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
             done
+            guard_verified+="$c"$'\n'
             echo "guard: $c is pull request #$number, $approved"
           }
 
+          guard_first=$(git rev-list --first-parent --parents "${guard_range[@]}") \
+            || guard_fail "cannot list the first-parent history"
           guard_count=0
-          for guard_c in $guard_commits; do
+          while read -r guard_c guard_p1 guard_more; do
+            [[ -n "$guard_c" ]] || continue
             [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
-            guard_check_commit "$guard_c" </dev/null
+            if [[ -n "$guard_more" || -z "$guard_p1" ]]; then
+              # A merge, or the root commit (which fails: it has no pull request).
+              guard_check_commit "$guard_c" </dev/null
+            elif ! git diff --quiet "$guard_p1" "$guard_c" -- "${guard_protected[@]}" </dev/null; then
+              guard_check_commit "$guard_c" </dev/null
+            else
+              continue
+            fi
             guard_count=$((guard_count + 1))
+          done <<<"$guard_first"
+
+          # Every protected change in the whole history after the baseline, through any parent,
+          # belongs to a verified commit or to a verified pull request.
+          guard_touching=$(git rev-list --full-history "${guard_range[@]}" -- "${guard_protected[@]}") \
+            || guard_fail "cannot list the commits that touch protected paths"
+          for guard_c in $guard_touching; do
+            [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+            grep -qxF -- "$guard_c" <<<"$guard_verified$guard_covered" \
+              || guard_fail "commit $guard_c changes protected paths outside a verified pull request"
           done
-          echo "guard: $guard_count protected change(s) after the baseline verified"
+          echo "guard: $guard_count merge(s) or protected change(s) after the baseline verified"
 
           guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
           guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
@@ -423,15 +461,20 @@ jobs:
             echo "the deployed site matches main"
           fi
 
-  deploy:
-    name: Deploy
+  # A separate job: only it can dispatch workflows. pages.yml guards the commit again.
+  pages:
+    name: Request the Pages deploy
     needs: refresh
     if: always() && needs.refresh.result == 'success' && needs.refresh.outputs.deploy_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-      pull-requests: read
-    uses: ./.github/workflows/pages.yml
-    with:
-      ref: ${{ needs.refresh.outputs.deploy_sha }}
+      actions: write
+    steps:
+      - name: Dispatch pages.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.refresh.outputs.deploy_sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid commit"; exit 1; }
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f "sha=$SHA"

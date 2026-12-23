@@ -168,6 +168,28 @@ def versions(**state) -> dict:
     return {k[1:].replace("_", "."): {"yanked": r is not None, "yank_reason": r} for k, r in state.items()}
 
 
+def strip_keys(changes: list[dict]) -> list[dict]:
+    return [{k: v for k, v in c.items() if k != "key"} for c in changes]
+
+
+class Patch:
+    """Replaces module attributes of `intake` for the duration of a with block."""
+
+    def __init__(self, **attrs):
+        self.attrs = attrs
+        self.saved = {}
+
+    def __enter__(self):
+        for k, v in self.attrs.items():
+            self.saved[k] = getattr(intake, k)
+            setattr(intake, k, v)
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            setattr(intake, k, v)
+
+
 class Yanks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -182,11 +204,11 @@ class Yanks(unittest.TestCase):
         path.write_text(text)
         return str(path)
 
-    def changes(self, y: dict, trout: str | None = "default") -> list[dict]:
+    def changes(self, y: dict, trout: str | None = "default", keep_key: bool = False) -> list[dict]:
         with redirect_stderr(io.StringIO()) as err:
             out = intake.yank_changes("pkg", y, self.trout if trout == "default" else trout)
         self.err = err.getvalue()
-        return out
+        return out if keep_key else strip_keys(out)
 
     def test_yank_and_unyank_from_the_owner_file(self):
         y = {"versions": versions(v0_1_0=None, v0_2_0="old", v0_3_0="same"),
@@ -232,6 +254,17 @@ class Yanks(unittest.TestCase):
              "owner_file": self.file("o.toml", yank_doc(**{k[1:]: "r" for k in many}))}
         self.assertEqual(len(self.changes(y)), intake.MAX_YANKS_PER_PACKAGE)
 
+    def test_blocked_state_is_skipped_until_the_file_changes(self):
+        y = {"versions": versions(v0_1_0=None), "owner_state": "present", "operator_file": None,
+             "owner_file": self.file("o.toml", yank_doc(v0_1_0="broken"))}
+        changes = self.changes(y, keep_key=True)
+        key = changes[0]["key"]
+        self.assertTrue(intake.valid_sha256(key))
+        self.assertEqual(self.changes({**y, "blocked": key}), [])
+        self.assertIn("refused 3 times", self.err)
+        y["owner_file"] = self.file("o2.toml", yank_doc(v0_1_0="other reason"))
+        self.assertEqual(len(self.changes({**y, "blocked": key})), 1)
+
     def test_trout_output_is_checked(self):
         bad = self.file("weird.toml", json.dumps([{"version": "1.0", "reason": "x"}]))
         self.assertIsNone(intake.trout_yanks(self.trout, bad))
@@ -242,44 +275,30 @@ class Yanks(unittest.TestCase):
 
 RECORD = b'{"record":1}\n'
 DIGEST = hashlib.sha256(RECORD).hexdigest()
+UPDATED = "2026-12-01T00:00:00Z"
+
+
+def asset_key(name: str, version: str) -> str:
+    return f"RA_{name.replace('-', '_')}_{version.replace('.', '_')}@{UPDATED}"
 
 
 def release(version: str, created: str = "2026-12-01T00:00:00Z", *, draft: bool = False, name: str = "pkg",
             archive: int = 10, assets: bool = True, tag: str | None = None) -> dict:
-    nodes = [
-        {"name": f"{name}-{version}.tar", "size": archive},
-        {"name": f"{name}-{version}.record.json", "size": len(RECORD)},
-        {"name": f"{name}-{version}.sigstore.json", "size": 3},
-    ] if assets else []
+    def asset(ext, size):
+        return {"id": f"RA_{name.replace('-', '_')}_{version.replace('.', '_')}{'' if ext == 'record.json' else '_' + ext.replace('.', '_')}",
+                "name": f"{name}-{version}.{ext}", "size": size, "updatedAt": UPDATED}
+    nodes = [asset("tar", archive), asset("record.json", len(RECORD)), asset("sigstore.json", 3)] if assets else []
     return {"tagName": tag or f"v{version}", "isDraft": draft, "createdAt": created, "releaseAssets": {"nodes": nodes}}
 
 
-def node(*releases: dict, yanks: str | None = None, blob: dict | None = None) -> dict:
+def node(*releases: dict, yanks: int | None = None, blob: dict | None = None) -> dict:
+    """A repository node; `yanks` is the byte size of a present .trout/yanks.toml."""
     out = {"nameWithOwner": "x/y", "isPrivate": False, "releases": {"nodes": list(releases)}, "yanks": None}
     if yanks is not None:
-        out["yanks"] = {"__typename": "Blob", "byteSize": len(yanks.encode()), "isBinary": False,
-                        "isTruncated": False, "text": yanks}
+        out["yanks"] = {"__typename": "Blob", "byteSize": yanks, "isBinary": False, "isTruncated": False}
     if blob is not None:
         out["yanks"] = blob
     return out
-
-
-class Patch:
-    """Replaces module attributes of `intake` for the duration of a with block."""
-
-    def __init__(self, **attrs):
-        self.attrs = attrs
-        self.saved = {}
-
-    def __enter__(self):
-        for k, v in self.attrs.items():
-            self.saved[k] = getattr(intake, k)
-            setattr(intake, k, v)
-        return self
-
-    def __exit__(self, *exc):
-        for k, v in self.saved.items():
-            setattr(intake, k, v)
 
 
 def record_get(url, limit, **kw):
@@ -288,21 +307,34 @@ def record_get(url, limit, **kw):
     return RECORD
 
 
+def reject(index: Path, name: str, version: str, **doc) -> None:
+    (index / "rejections" / name).mkdir(parents=True, exist_ok=True)
+    (index / "rejections" / name / f"{version}.json").write_text(json.dumps(doc))
+
+
 class Discover(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.index = make_index(Path(self.tmp.name) / "index")
         self.state = Path(self.tmp.name) / "state"
         self.state.mkdir()
+        self.gets = []
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def package(self, name="pkg", repos=("acme/pkg",), nodes=None, listed=False, versions=None):
+    def package(self, name="pkg", repos=("acme/pkg",), nodes=None, listed=False, versions=None,
+                get=None, yank_text=lambda repo: "[]"):
         pkg = {"repos": list(repos), "listed": listed, "versions": versions or {}}
-        with Patch(http_get=record_get), redirect_stderr(io.StringIO()) as err:
-            found, yanks = intake.discover_package(self.index, self.state, name, pkg, nodes)
+
+        def counting_get(url, limit, **kw):
+            self.gets.append(url)
+            return (get or record_get)(url, limit, **kw)
+
+        with Patch(http_get=counting_get, fetch_yank_text=yank_text), redirect_stderr(io.StringIO()) as err:
+            found, yanks, failures = intake.discover_package(self.index, self.state, name, pkg, nodes)
         self.err = err.getvalue()
+        self.failures = failures
         return found, yanks
 
     def test_active_repositories(self):
@@ -318,15 +350,14 @@ class Discover(unittest.TestCase):
         self.assertEqual(intake.active_repositories(auths, NOW), ["acme/one"])
 
     def test_release_assets(self):
-        assets = [
-            {"name": "pkg-0.1.0.tar", "size": 10},
-            {"name": "pkg-0.1.0.record.json", "size": 2},
-            {"name": "pkg-0.1.0.sigstore.json", "size": 3},
-            {"name": "../../evil", "size": 1},
-        ]
-        self.assertEqual(intake.release_assets(assets, "pkg", "0.1.0"), {"record": 2, "bundle": 3, "archive": 10})
+        assets = release("0.1.0")["releaseAssets"]["nodes"] + [{"name": "../../evil", "size": 1}]
+        got = intake.release_assets(assets, "pkg", "0.1.0")
+        self.assertEqual({k: v["size"] for k, v in got.items()}, {"record": len(RECORD), "bundle": 3, "archive": 10})
+        self.assertEqual(got["record"]["key"], asset_key("pkg", "0.1.0"))
         self.assertIsNone(intake.release_assets(assets[1:], "pkg", "0.1.0"))
         self.assertIsNone(intake.release_assets("nope", "pkg", "0.1.0"))
+        bad_id = [{**a, "id": "x y"} for a in assets[:3]]
+        self.assertIsNone(intake.release_assets(bad_id, "pkg", "0.1.0")["record"]["key"])
 
     def test_new_releases_oldest_first_capped_per_package(self):
         nodes = {"acme/pkg": node(
@@ -346,16 +377,38 @@ class Discover(unittest.TestCase):
         c = found[0]
         self.assertEqual(c["id"], f"pkg@0.1.0 acme/pkg {DIGEST}")
         self.assertEqual(c["record_sha256"], DIGEST)
+        self.assertEqual(c["record_asset"], asset_key("pkg", "0.1.0"))
         self.assertIn("archive size out of bounds", self.err)
 
     def test_rejected_bytes_are_skipped_new_bytes_retried(self):
         nodes = {"acme/pkg": node(release("0.1.0"))}
-        (self.index / "rejections" / "pkg").mkdir()
-        rejection = self.index / "rejections" / "pkg" / "0.1.0.json"
-        rejection.write_text(json.dumps({"record_sha256": DIGEST}))
+        reject(self.index, "pkg", "0.1.0", record_sha256=DIGEST)
         self.assertEqual(self.package(nodes=nodes)[0], [])
-        rejection.write_text(json.dumps({"record_sha256": SHA}))
+        reject(self.index, "pkg", "0.1.0", record_sha256=SHA)
         self.assertEqual(len(self.package(nodes=nodes)[0]), 1)
+
+    def test_rejected_assets_cost_no_fetch_budget(self):
+        # Seven old rejected releases and one new valid release: the new one is found.
+        old = [release(f"0.{i}.0", f"2026-11-0{i + 1}T00:00:00Z") for i in range(7)]
+        for i in range(7):
+            reject(self.index, "pkg", f"0.{i}.0", record_asset=asset_key("pkg", f"0.{i}.0"), record_sha256=None)
+        nodes = {"acme/pkg": node(*old, release("1.0.0", "2026-12-20T00:00:00Z"))}
+        found, _ = self.package(nodes=nodes)
+        self.assertEqual([c["version"] for c in found], ["1.0.0"])
+        self.assertEqual(len(self.gets), 1)
+        # A replaced asset (new id or update time) is fetched again.
+        reject(self.index, "pkg", "0.0.0", record_asset="RA_other@" + UPDATED)
+        found, _ = self.package(nodes=nodes)
+        self.assertEqual([c["version"] for c in found], ["0.0.0", "1.0.0"])
+
+    def test_download_failures_are_reported(self):
+        def failing(url, limit, **kw):
+            raise intake.NotFound(url)
+
+        found, _ = self.package(nodes={"acme/pkg": node(release("0.1.0"))}, get=failing)
+        self.assertEqual(found, [])
+        self.assertEqual(self.failures, [{"name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
+                                          "repository": "acme/pkg", "record_asset": asset_key("pkg", "0.1.0")}])
 
     def test_conflicting_repositories_skip_the_package(self):
         nodes = {"acme/a": node(release("0.1.0")), "acme/b": node(release("0.1.0"))}
@@ -373,24 +426,35 @@ class Discover(unittest.TestCase):
 
     def test_yank_files_of_listed_packages(self):
         listed = {"0.1.0": {"yanked": False, "yank_reason": None}}
-        _, y = self.package(nodes={"acme/pkg": node(yanks="[]")}, listed=True, versions=listed)
+        asked = []
+        _, y = self.package(nodes={"acme/pkg": node(yanks=2)}, listed=True, versions=listed,
+                            yank_text=lambda repo: asked.append(repo) or "[]")
+        self.assertEqual(asked, ["acme/pkg"])
         self.assertEqual(y["owner_state"], "present")
         self.assertEqual(Path(y["owner_file"]).read_text(), "[]")
         self.assertIsNone(y["operator_file"])
+        self.assertIsNone(y["blocked"])
+        _, y = self.package(nodes={"acme/pkg": node(yanks=2)}, listed=True, versions=listed, yank_text=lambda r: None)
+        self.assertEqual(y["owner_state"], "error")
         _, y = self.package(nodes={"acme/pkg": node()}, listed=True, versions=listed)
         self.assertEqual(y["owner_state"], "absent")
-        too_big = {"__typename": "Blob", "byteSize": intake.MAX_YANKS + 1, "isBinary": False, "isTruncated": False, "text": "x"}
-        _, y = self.package(nodes={"acme/pkg": node(blob=too_big)}, listed=True, versions=listed)
-        self.assertEqual(y["owner_state"], "error")
+        # Too large: the text is never requested.
+        asked.clear()
+        _, y = self.package(nodes={"acme/pkg": node(yanks=intake.MAX_YANKS + 1)}, listed=True, versions=listed,
+                            yank_text=lambda repo: asked.append(repo) or "[]")
+        self.assertEqual((y["owner_state"], asked), ("error", []))
         _, y = self.package(nodes={"acme/pkg": node(blob={"__typename": "Tree"})}, listed=True, versions=listed)
         self.assertEqual(y["owner_state"], "error")
         _, y = self.package(nodes={"acme/pkg": None}, listed=True, versions=listed)
         self.assertEqual(y["owner_state"], "none")
         (self.index / "yanks" / "pkg.toml").write_text("[]")
+        (self.index / "rejections" / "pkg").mkdir(parents=True, exist_ok=True)
+        (self.index / "rejections" / "pkg" / "yanks.json").write_text(json.dumps({"key": SHA, "errors": 3}))
         _, y = self.package(repos=("acme/a", "acme/b"), nodes={"acme/a": node(), "acme/b": node()},
                             listed=True, versions=listed)
         self.assertEqual(y["owner_state"], "none")
         self.assertTrue(y["operator_file"].endswith("pkg.toml"))
+        self.assertEqual(y["blocked"], SHA)
 
     def test_require_feed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -427,7 +491,7 @@ class DiscoverFetch(unittest.TestCase):
                     out[f"acme/{n}"] = node(
                         release("1.0.0", f"2026-12-{10 + i:02d}T00:00:00Z", name=n),
                         release("1.1.0", f"2026-12-{10 + i:02d}T01:00:00Z", name=n),
-                        release("1.2.0", f"2026-12-01T00:00:00Z", name=n),
+                        release("1.2.0", "2026-12-01T00:00:00Z", name=n),
                     )
                 out["acme/broken"] = {"isPrivate": False, "releases": "boom", "yanks": None}
                 return out
@@ -442,6 +506,7 @@ class DiscoverFetch(unittest.TestCase):
             self.assertLessEqual(max(per_name.values()), intake.MAX_PER_PACKAGE)
             self.assertIn("broken: skipped this run (AttributeError)", err)
             self.assertIn("need_trout=false", outputs)
+            self.assertEqual(state["failures"], [])
 
     def test_rate_limit_stops_the_run(self):
         with tempfile.TemporaryDirectory() as d:
@@ -455,40 +520,91 @@ class DiscoverFetch(unittest.TestCase):
                 self.run_fetch(index, fetch)
             self.assertIn("rate limit", str(ctx.exception))
 
-    def test_batches_and_private_repositories(self):
-        calls = []
 
-        def fake_graphql(query, variables):
-            calls.append(variables)
-            data = {}
-            for i in range(len(variables) // 2):
-                repo = f"{variables[f'o{i}']}/{variables[f'n{i}']}"
-                if repo == "acme/r3":
-                    data[f"r{i}"] = {**node(), "isPrivate": True}
-                elif repo != "acme/r4":
-                    data[f"r{i}"] = node()
-            return data
+class Batching(unittest.TestCase):
+    """fake GraphQL: `bad` repositories make the whole request fail, `errs` maps a
+    repository to an error tied to its alias, `private` repositories are private."""
 
+    def fake(self, bad=(), errs=None, private=(), unattributed=()):
+        self.calls = []
+
+        def graphql(query, variables):
+            batch = [f"{variables[f'o{i}']}/{variables[f'n{i}']}" for i in range(len(variables) // 2)]
+            self.calls.append(batch)
+            if any(r in bad for r in batch):
+                raise intake.GraphQLFailure("HTTP 502")
+            data, errors = {}, []
+            for i, repo in enumerate(batch):
+                if repo in unattributed:
+                    errors.append({"type": "INTERNAL", "path": ["somewhere"]})
+                if (errs or {}).get(repo):
+                    errors.append({"type": errs[repo], "path": [f"r{i}", "releases"]})
+                    data[f"r{i}"] = None
+                else:
+                    data[f"r{i}"] = {**node(), "isPrivate": repo in private}
+            return data, errors
+        return graphql
+
+    def test_batches_of_25(self):
         repos = [f"acme/r{i}" for i in range(30)]
-        with Patch(graphql=fake_graphql):
+        with Patch(graphql=self.fake(private={"acme/r3"})):
             out = intake.fetch_repositories(repos)
-        self.assertEqual([len(c) // 2 for c in calls], [25, 5])
+        self.assertEqual([len(c) for c in self.calls], [25, 5])
         self.assertIsNone(out["acme/r3"])
-        self.assertIsNone(out["acme/r4"])
         self.assertIsNotNone(out["acme/r5"])
+
+    def test_failing_batch_is_split_down_to_the_bad_repository(self):
+        repos = [f"acme/r{i}" for i in range(25)]
+        with Patch(graphql=self.fake(bad={"acme/r7"})), redirect_stderr(io.StringIO()) as err:
+            out = intake.fetch_repositories(repos)
+        self.assertEqual([r for r, n in out.items() if n is None], ["acme/r7"])
+        self.assertEqual(len(out), 25)
+        self.assertIn(["acme/r7"], self.calls)
+        self.assertIn("acme/r7: cannot read the repository", err.getvalue())
+
+    def test_errors_are_attributed_by_path(self):
+        repos = [f"acme/r{i}" for i in range(5)]
+        with Patch(graphql=self.fake(errs={"acme/r1": "NOT_FOUND", "acme/r2": "FORBIDDEN"})), \
+                redirect_stderr(io.StringIO()) as err:
+            out = intake.fetch_repositories(repos)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(sorted(r for r, n in out.items() if n is None), ["acme/r1", "acme/r2"])
+        self.assertIn("acme/r2: GraphQL error FORBIDDEN", err.getvalue())
+        self.assertNotIn("acme/r1", err.getvalue())
+
+    def test_unattributed_errors_split_the_batch(self):
+        repos = [f"acme/r{i}" for i in range(4)]
+        with Patch(graphql=self.fake(unattributed={"acme/r2"})), redirect_stderr(io.StringIO()):
+            out = intake.fetch_repositories(repos)
+        self.assertEqual([r for r, n in out.items() if n is None], ["acme/r2"])
 
     def test_graphql_errors(self):
         def answer(doc):
             return lambda *a, **kw: json.dumps(doc).encode()
 
-        with Patch(http_request=answer({"data": {"r0": None}, "errors": [{"type": "NOT_FOUND"}]})):
-            self.assertEqual(intake.graphql("q", {}), {"r0": None})
+        with Patch(http_request=answer({"data": {"r0": None}, "errors": [{"type": "NOT_FOUND", "path": ["r0"]}]})):
+            self.assertEqual(intake.graphql("q", {}), ({"r0": None}, [{"type": "NOT_FOUND", "path": ["r0"]}]))
         with Patch(http_request=answer({"errors": [{"type": "RATE_LIMITED"}]})):
             with self.assertRaises(intake.RateLimited):
                 intake.graphql("q", {})
-        with Patch(http_request=answer({"errors": [{"type": "FORBIDDEN"}]})):
-            with self.assertRaises(intake.Fatal):
-                intake.graphql("q", {})
+        for doc in ({"errors": [{"type": "FORBIDDEN"}]}, {"data": {}, "errors": ["x"]}, []):
+            with Patch(http_request=answer(doc)):
+                with self.assertRaises(intake.GraphQLFailure):
+                    intake.graphql("q", {})
+
+    def test_yank_text_is_fetched_per_repository_and_bounded(self):
+        def answer(obj, errors=()):
+            return lambda q, v: ({"repository": {"object": obj}}, list(errors))
+
+        blob = {"__typename": "Blob", "byteSize": 2, "isBinary": False, "isTruncated": False, "text": "[]"}
+        with Patch(graphql=answer(blob)):
+            self.assertEqual(intake.fetch_yank_text("acme/pkg"), "[]")
+        for bad in ({**blob, "isTruncated": True}, {**blob, "byteSize": intake.MAX_YANKS + 1},
+                    {**blob, "text": "x" * (intake.MAX_YANKS + 1)}, {**blob, "isBinary": True}, None):
+            with Patch(graphql=answer(bad)):
+                self.assertIsNone(intake.fetch_yank_text("acme/pkg"))
+        with Patch(graphql=answer(blob, [{"type": "X"}])):
+            self.assertIsNone(intake.fetch_yank_text("acme/pkg"))
 
     def test_http_403_is_a_rate_limit(self):
         import urllib.error
@@ -504,6 +620,17 @@ class DiscoverFetch(unittest.TestCase):
                 intake.http_get("https://github.com/a/b/releases/download/v1.0.0/x", 10)
 
 
+GOOD = {"id": f"pkg@0.1.0 acme/pkg {SHA}", "name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
+        "repository": "acme/pkg", "record_sha256": SHA, "record_asset": "RA_x@" + UPDATED}
+
+
+def write_plan(d: Path, plan: dict) -> tuple[str, str]:
+    data = intake.canonical_json(plan)
+    path = d / "plan.json"
+    path.write_bytes(data)
+    return str(path), hashlib.sha256(data).hexdigest()
+
+
 class Plan(unittest.TestCase):
     def test_plan_file_and_outputs(self):
         with tempfile.TemporaryDirectory() as d:
@@ -511,15 +638,16 @@ class Plan(unittest.TestCase):
             trout = make_trout(d)
             state = d / "state"
             state.mkdir()
-            cands = [{"id": f"pkg@0.1.0 acme/pkg {SHA}", "name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
-                      "repository": "acme/pkg", "record_sha256": SHA, "created_at": "2026-12-01T00:00:00Z"}]
+            cands = [{**GOOD, "created_at": "2026-12-01T00:00:00Z"}]
+            failures = [{"name": "bad", "version": "1.0.0", "tag": "v1.0.0", "repository": "acme/bad",
+                         "record_asset": "RA_b@" + UPDATED}]
             yanks = {}
             for n in ("a", "b", "c"):
                 f = d / f"{n}.toml"
                 f.write_text(yank_doc(**{f"1_0_{i}": "r" for i in range(25)}))
                 yanks[n] = {"versions": versions(**{f"v1_0_{i}": None for i in range(25)}),
-                            "owner_state": "present", "owner_file": str(f), "operator_file": None}
-            (state / "state.json").write_bytes(intake.canonical_json({"candidates": cands, "yanks": yanks}))
+                            "owner_state": "present", "owner_file": str(f), "operator_file": None, "blocked": None}
+            (state / "state.json").write_bytes(intake.canonical_json({"candidates": cands, "failures": failures, "yanks": yanks}))
             plan = d / "plan.json"
             out_file = d / "out.txt"
             os.environ["GITHUB_OUTPUT"] = str(out_file)
@@ -532,29 +660,35 @@ class Plan(unittest.TestCase):
             doc = json.loads(plan.read_text())
             self.assertEqual(len(doc["yanks"]), intake.MAX_YANKS_PER_RUN)
             self.assertNotIn("created_at", doc["candidates"][0])
+            self.assertEqual(doc["failures"], failures)
             outputs = dict(line.split("=", 1) for line in out_file.read_text().splitlines())
             self.assertEqual(outputs["plan_sha256"], hashlib.sha256(plan.read_bytes()).hexdigest())
             self.assertEqual(outputs["count"], "1")
             self.assertEqual(outputs["yank_count"], "50")
+            self.assertEqual(outputs["failure_count"], "1")
             self.assertEqual(json.loads(outputs["matrix"])["include"][0]["id"], cands[0]["id"])
+            intake.read_plan(str(plan), outputs["plan_sha256"])
+            with self.assertRaises(intake.Fatal):
+                intake.read_plan(str(plan), "0" * 64)
 
     def test_validate_plan_rejects_tampering(self):
-        good = {"id": f"pkg@0.1.0 acme/pkg {SHA}", "name": "pkg", "version": "0.1.0", "tag": "v0.1.0",
-                "repository": "acme/pkg", "record_sha256": SHA}
-        intake.validate_plan({"candidates": [good], "yanks": []})
+        intake.validate_plan({"candidates": [GOOD], "failures": [], "yanks": []})
         for change in [{"tag": "v0.2.0"}, {"id": f"pkg@0.1.0 acme/other {SHA}"}, {"repository": "a/b c"},
-                       {"name": "A"}, {"record_sha256": "z" * 64}, {"extra": 1}]:
+                       {"name": "A"}, {"record_sha256": "z" * 64}, {"extra": 1}, {"record_asset": "x"}]:
             with self.assertRaises(intake.Fatal):
-                intake.validate_plan({"candidates": [{**good, **change}], "yanks": []})
+                intake.validate_plan({"candidates": [{**GOOD, **change}], "failures": [], "yanks": []})
         with self.assertRaises(intake.Fatal):
-            intake.validate_plan({"candidates": [good, good], "yanks": []})
-        other_repo = {**good, "repository": "acme/b", "id": f"pkg@0.1.0 acme/b {SHA}"}
+            intake.validate_plan({"candidates": [GOOD, GOOD], "failures": [], "yanks": []})
+        other_repo = {**GOOD, "repository": "acme/b", "id": f"pkg@0.1.0 acme/b {SHA}"}
         with self.assertRaises(intake.Fatal):
-            intake.validate_plan({"candidates": [good, other_repo], "yanks": []})
+            intake.validate_plan({"candidates": [GOOD, other_repo], "failures": [], "yanks": []})
+        for y in [{"kind": "yank", "name": "pkg", "version": "0.1.0", "reason": "a\nb", "key": SHA},
+                  {"kind": "delete", "name": "pkg", "version": "0.1.0", "key": SHA},
+                  {"kind": "unyank", "name": "pkg", "version": "0.1.0"}]:
+            with self.assertRaises(intake.Fatal):
+                intake.validate_plan({"candidates": [], "failures": [], "yanks": [y]})
         with self.assertRaises(intake.Fatal):
-            intake.validate_plan({"candidates": [], "yanks": [{"kind": "yank", "name": "pkg", "version": "0.1.0", "reason": "a\nb"}]})
-        with self.assertRaises(intake.Fatal):
-            intake.validate_plan({"candidates": [], "yanks": [{"kind": "delete", "name": "pkg", "version": "0.1.0"}]})
+            intake.validate_plan({"candidates": [], "failures": [{**GOOD}], "yanks": []})
 
     def test_fetch_checks_the_record_digest(self):
         with tempfile.TemporaryDirectory() as d:
@@ -577,7 +711,7 @@ def workflow_jq(start: str, end: str) -> str:
 
 @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
 class ApplyLegs(unittest.TestCase):
-    """Runs the jq programs of the apply job in intake.yml."""
+    """Runs the jq program of the apply job in intake.yml."""
 
     ID = f"pkg@0.1.0 acme/pkg {SHA}"
 
@@ -598,15 +732,18 @@ class ApplyLegs(unittest.TestCase):
         t, s = f"test {self.ID}", "Run the test gate"
         self.assertEqual(self.leg([self.job("success")], t, s), "passed")
         self.assertEqual(self.leg([self.job("failure", "failure")], t, s), "failed")
-        # A step timeout shows as a cancelled step in a failed job: a rejection.
-        self.assertEqual(self.leg([self.job("failure", "cancelled")], t, s), "failed")
-        self.assertEqual(self.leg([self.job("failure")], t, s), "error")
+        # A step or job timeout (a cancelled step) is an error, never a rejection.
+        self.assertEqual(self.leg([self.job("failure", "cancelled")], t, s), "error")
         self.assertEqual(self.leg([self.job("cancelled", "cancelled")], t, s), "error")
+        self.assertEqual(self.leg([self.job("cancelled", "failure")], t, s), "error")
+        self.assertEqual(self.leg([self.job("failure")], t, s), "error")
         self.assertEqual(self.leg([self.job("success", kind="static")], t, s), "error")
         self.assertEqual(self.leg([self.job("success"), self.job("success")], t, s), "error")
         self.assertEqual(self.leg([self.job("success", status="in_progress")], t, s), "error")
         self.assertEqual(self.leg([self.job("failure", "failure", kind="static")],
                                   f"static {self.ID}", "Run the static gate"), "failed")
+        self.assertEqual(self.leg([self.job("failure", "cancelled", kind="static")],
+                                  f"static {self.ID}", "Run the static gate"), "error")
         # The same name and version from another repository or other bytes is another leg.
         self.assertEqual(self.leg([self.job("success")], f"test pkg@0.1.0 acme/other {SHA}", s), "error")
 
@@ -614,11 +751,13 @@ class ApplyLegs(unittest.TestCase):
 class Report(unittest.TestCase):
     URL = "https://github.com/petal-labs/trout-index/actions/runs/1"
 
-    def report(self, index: Path, results: list) -> str:
+    def report(self, index: Path, results: list, failures: list = ()) -> str:
         comment = index.parent / "comment.md"
+        plan, digest = write_plan(index.parent, {"candidates": [], "failures": list(failures), "yanks": []})
         os.environ["RESULTS"] = json.dumps(results)
         os.environ.pop("GITHUB_OUTPUT", None)
-        args = type("A", (), {"index": str(index), "run_url": self.URL, "comment": str(comment), "now": str(NOW)})()
+        args = type("A", (), {"index": str(index), "run_url": self.URL, "comment": str(comment), "now": str(NOW),
+                              "plan": plan, "plan_sha256": digest})()
         try:
             with redirect_stdout(io.StringIO()):
                 intake.cmd_report(args)
@@ -627,9 +766,9 @@ class Report(unittest.TestCase):
         return comment.read_text()
 
     @staticmethod
-    def result(name, outcome, sha=SHA):
-        return {"name": name, "version": "1.0.0", "tag": "v1.0.0", "repository": f"acme/{name}",
-                "record_sha256": sha, "outcome": outcome}
+    def result(name, outcome, sha=SHA, asset="RA_a@" + UPDATED):
+        return {"kind": "release", "name": name, "version": "1.0.0", "tag": "v1.0.0", "repository": f"acme/{name}",
+                "record_sha256": sha, "record_asset": asset, "outcome": outcome}
 
     def files(self, index: Path) -> list[str]:
         return sorted(p.relative_to(index / "rejections").as_posix() for p in (index / "rejections").rglob("*.json"))
@@ -640,7 +779,8 @@ class Report(unittest.TestCase):
             body = self.report(index, [self.result("st", "rejected_static"), self.result("te", "rejected_test"),
                                        self.result("ok", "listed")])
             self.assertEqual(self.files(index), ["st/1.0.0.json", "te/1.0.0.json"])
-            self.assertEqual(json.loads((index / "rejections/st/1.0.0.json").read_text())["stage"], "static")
+            doc = json.loads((index / "rejections/st/1.0.0.json").read_text())
+            self.assertEqual((doc["stage"], doc["record_asset"]), ("static", "RA_a@" + UPDATED))
             self.assertEqual(json.loads((index / "rejections/te/1.0.0.json").read_text())["stage"], "test")
             self.assertIn("@acme", body)
             self.assertNotIn("acme/ok", body)
@@ -651,40 +791,108 @@ class Report(unittest.TestCase):
             for _ in range(intake.MAX_ERRORS - 1):
                 self.assertEqual(self.report(index, [self.result("tmp", "error")]), "")
             self.assertEqual(self.files(index), ["tmp/1.0.0.errors.json"])
-            # Other bytes start counting again.
-            self.report(index, [self.result("tmp", "error", sha="b" * 64)])
+            # A replaced asset starts counting again.
+            new = "RA_b@" + UPDATED
+            self.report(index, [self.result("tmp", "error", asset=new)])
             doc = json.loads((index / "rejections/tmp/1.0.0.errors.json").read_text())
-            self.assertEqual(doc, {"errors": 1, "record_sha256": "b" * 64})
+            self.assertEqual(doc, {"errors": 1, "key": new})
             for _ in range(intake.MAX_ERRORS - 1):
-                self.report(index, [self.result("tmp", "error", sha="b" * 64)])
+                self.report(index, [self.result("tmp", "error", asset=new)])
             self.assertEqual(self.files(index), ["tmp/1.0.0.json"])
             doc = json.loads((index / "rejections/tmp/1.0.0.json").read_text())
-            self.assertEqual(doc["stage"], "errors")
+            self.assertEqual((doc["stage"], doc["record_asset"]), ("errors", new))
             # A listing clears the error count.
             self.report(index, [self.result("tmp2", "error")])
             self.report(index, [self.result("tmp2", "listed")])
             self.assertNotIn("tmp2/1.0.0.errors.json", self.files(index))
 
-    def test_rejects_bad_results(self):
+    def test_download_failures_count_as_errors(self):
+        failure = {"name": "dl", "version": "1.0.0", "tag": "v1.0.0", "repository": "acme/dl",
+                   "record_asset": "RA_d@" + UPDATED}
+        with tempfile.TemporaryDirectory() as d:
+            index = make_index(Path(d) / "index")
+            for _ in range(intake.MAX_ERRORS - 1):
+                self.assertEqual(self.report(index, [], [failure]), "")
+            body = self.report(index, [], [failure])
+            doc = json.loads((index / "rejections/dl/1.0.0.json").read_text())
+            self.assertEqual((doc["stage"], doc["record_sha256"], doc["record_asset"]),
+                             ("errors", None, failure["record_asset"]))
+            self.assertIn("not downloadable", body)
+            # Discover now skips it without a download.
+            self.assertTrue(intake.already_rejected(index, "dl", "1.0.0", asset=failure["record_asset"]))
+
+    def test_yank_errors_stop_after_three(self):
+        def yanks(outcome, key=SHA):
+            return [{"kind": "yanks", "name": "pkg", "key": key, "outcome": "applied"},
+                    {"kind": "yanks", "name": "pkg", "key": key, "outcome": outcome}]
+
+        with tempfile.TemporaryDirectory() as d:
+            index = make_index(Path(d) / "index")
+            for _ in range(intake.MAX_ERRORS - 1):
+                self.assertEqual(self.report(index, yanks("error")), "")
+            self.assertIsNone(intake.blocked_yanks(index, "pkg"))
+            body = self.report(index, yanks("error"))
+            self.assertIn("refused 3 times", body)
+            self.assertEqual(intake.blocked_yanks(index, "pkg"), SHA)
+            self.report(index, yanks("applied", key="b" * 64))
+            self.assertEqual(self.files(index), [])
+
+    def test_rejects_bad_results_and_plans(self):
         with self.assertRaises(intake.Fatal):
             intake.validate_results([{**self.result("pkg", "listed"), "outcome": "listed\n::error::x"}])
         with self.assertRaises(intake.Fatal):
             intake.validate_results([{**self.result("pkg", "listed"), "label": "c0"}])
+        with self.assertRaises(intake.Fatal):
+            intake.validate_results([{"kind": "yanks", "name": "pkg", "key": SHA, "outcome": "listed"}])
+        with tempfile.TemporaryDirectory() as d:
+            index = make_index(Path(d) / "index")
+            plan, _ = write_plan(Path(d), {"candidates": [], "failures": [], "yanks": []})
+            args = type("A", (), {"index": str(index), "run_url": self.URL, "comment": str(Path(d) / "c.md"),
+                                  "now": str(NOW), "plan": plan, "plan_sha256": SHA})()
+            with self.assertRaises(intake.Fatal):
+                intake.cmd_report(args)
 
 
 class PendingClaims(unittest.TestCase):
-    def test_counts_per_owner(self):
+    def run_cmd(self, func, **kw) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            func(type("A", (), kw)())
+        return out.getvalue().strip()
+
+    def test_quota_counts_the_issue_author_not_the_repository_owner(self):
         with tempfile.TemporaryDirectory() as d:
             index = make_index(Path(d))
             regs = index / "registrations"
-            (regs / "a.json").write_bytes(registration("a", repo="Acme/one"))
-            (regs / "b.json").write_bytes(registration("b", repo="acme/two"))
-            (regs / "c.json").write_bytes(registration("c", repo="other/x"))
-            (regs / "d.json").write_bytes(registration("mismatch", repo="acme/three"))
-            out = io.StringIO()
-            with redirect_stdout(out), redirect_stderr(io.StringIO()):
-                intake.cmd_pending_claims(type("A", (), {"index": str(index), "owner": "ACME"})())
-            self.assertEqual(out.getvalue().strip(), "2")
+            # Mallory (id 666) claims three names for the victim's repositories.
+            for n in ("a", "b", "c"):
+                (regs / f"{n}.json").write_bytes(registration(n, repo="victim/x"))
+                self.run_cmd(intake.cmd_record_author, index=str(index), name=n, author_id="666")
+            self.assertEqual(self.run_cmd(intake.cmd_pending_claims, index=str(index), author_id="666"), "3")
+            # The victim (id 42) still has a full quota.
+            self.assertEqual(self.run_cmd(intake.cmd_pending_claims, index=str(index), author_id="42"), "0")
+            # Listed or expired claims stop counting and are pruned.
+            (regs / "a.json").unlink()
+            self.assertEqual(self.run_cmd(intake.cmd_pending_claims, index=str(index), author_id="666"), "2")
+            self.run_cmd(intake.cmd_prune_authors, index=str(index))
+            self.assertEqual(json.loads((regs / ".authors").read_text()), {"b": 666, "c": 666})
+            self.assertTrue((regs / ".authors").read_bytes().endswith(b"}\n"))
+
+    def test_rejects_bad_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            index = make_index(Path(d))
+            for bad in ("0", "-1", "1e3", "", "12 3"):
+                with self.assertRaises(intake.Fatal):
+                    self.run_cmd(intake.cmd_pending_claims, index=str(index), author_id=bad)
+            with self.assertRaises(intake.Fatal):
+                self.run_cmd(intake.cmd_record_author, index=str(index), name="missing", author_id="1")
+            (index / "registrations" / ".authors").write_text('{"a": "x"}')
+            with self.assertRaises(intake.Fatal):
+                self.run_cmd(intake.cmd_pending_claims, index=str(index), author_id="1")
+
+    def test_trout_ignores_the_sidecar_name(self):
+        # trout reads every registrations/*.json as a claim; the sidecar must not match.
+        self.assertFalse(intake.AUTHORS_FILE.endswith(".json"))
 
 
 if __name__ == "__main__":

@@ -17,13 +17,16 @@ with Sigstore. The registry checks it again and lists it.
    and closes the issue. On failure, it replies with the reason and labels the issue
    `needs-human`. Edit the issue to try again.
 
-Each repository owner can hold at most 3 pending claims at a time. Publish a release for
-one of them before claiming another name.
+Each person can hold at most 3 pending claims at a time, counted by the GitHub account
+that opened the registration issue (the bot keeps that in `registrations/.authors`).
+Claims someone else filed for your repository do not count against you. Publish a
+release for one of your claims before claiming another name.
 
 A pending claim becomes ownership when the first release signed by
 `https://github.com/<owner>/<repo>/<workflow>@refs/tags/v*` is admitted. The claim expires
 30 days after registration if no release is admitted by then. A daily job removes expired
-claims (as `trout registry expired-claims` lists them), and the name becomes free again.
+claims (as `trout registry expired-claims` lists them) and their `registrations/.authors`
+entries, and the name becomes free again.
 
 ## Publish a release
 
@@ -46,8 +49,8 @@ Within about 15 minutes, intake in this repository finds the release. Intake the
   1 MiB each);
 - re-checks the signature, the authorization, and the record against the archive, and
   re-runs fmt, check and verify (no package code runs in this step);
-- re-runs `trout test` on a separate runner (90-minute limit; a timeout counts as a test
-  failure);
+- re-runs `trout test` on a separate runner (90-minute limit; a timeout counts as an
+  error, not a test failure);
 - in the serialized apply job, reads both results, downloads the files again, checks
   that the record bytes are the ones that passed, applies them with
   `trout registry apply` (which re-checks the signature and authorization), signs the
@@ -57,7 +60,9 @@ Versions are immutable. A listed `name@version` never changes, and a version is 
 reused, even after a yank.
 
 Intake reads the latest 50 releases of each repository. Each run takes the oldest new
-releases first, at most 2 per package and 16 in all. Later releases are picked up in the
+releases first, at most 2 per package and 16 in all. Releases whose record asset already
+has a rejection are skipped without a download, so old failed releases never hold back a
+new one. Later releases are picked up in the
 next runs. If GitHub rate-limits intake, the run stops and the next run starts over; no
 release is dropped. When one package's data cannot be read, intake skips that package
 for the run and logs a warning.
@@ -78,7 +83,8 @@ Intake reads the file on every run, validates it with `trout registry yanks`, an
 changes within about 15 minutes (at most 20 changes per package and 50 per run; the rest
 follow in later runs). If the file cannot be read or parsed, intake leaves existing yanks
 unchanged. If a package has more than one authorized repository, owner yank files are
-ignored.
+ignored. If `trout registry apply` refuses a package's yank changes 3 times, intake says so
+on the **Admission failures** issue and stops retrying until the yanks file changes.
 
 Never use a yank to withdraw a release for security reasons. Use a revocation (see
 [POLICY.md](POLICY.md)).
@@ -92,10 +98,11 @@ When a release fails admission, intake:
 - records `rejections/<name>/<version>.json` with the record digest and the stage
   (`static`, `test` or `errors`), so the same bytes are not retried.
 
-A failed download, a runner failure or a change that `trout registry apply` refuses is an
-*error*, not a rejection. Errors are retried in the next run. Intake counts them per
-record digest in `rejections/<name>/<version>.errors.json`; after 3 errors for the same
-bytes it records a rejection with stage `errors`.
+A failed download, a timeout, a runner failure or a change that `trout registry apply`
+refuses is an *error*, not a rejection. Errors are retried in the next run. Intake counts
+them per record asset (its id and update time) in
+`rejections/<name>/<version>.errors.json`; after 3 errors for the same asset it records a
+rejection with stage `errors`. Replacing the release files starts over.
 
 To recover, fix the problem and publish a new version. You can also replace the release
 files of the unlisted version with new bytes, which intake retries. A maintainer can
@@ -125,7 +132,8 @@ This section is for the registry operator.
 | `intake.yml` apply | `TROUT_INDEX_KEY` (environment `index`), in the one step that runs `trout registry apply` | no |
 | `intake.yml` report, `refresh.yml` expire | `GITHUB_TOKEN` (contents) | no |
 | `refresh.yml` refresh | `TROUT_INDEX_KEY`, in the one `trout registry refresh` step | no |
-| `pages.yml` | Pages deployment | no |
+| `intake.yml` pages, `refresh.yml` pages | `GITHUB_TOKEN` (actions: write), to dispatch `pages.yml` | no |
+| `pages.yml` | Pages deployment, in its own run | no |
 
 No workflow uses a cache. Every job builds trout fresh from the pinned commit in
 `toolchain.txt`.
@@ -136,15 +144,26 @@ built inline from the pin. `ci/guard.sh` and `ci/push.sh` are the tested copies 
 inline guard and push blocks; `ci/inline_check.py` fails CI unless the inline copies are
 byte-identical. Other jobs may run `ci/` scripts.
 
+Pages never deploys inside an intake run. Package code ran in that run's admit-test
+jobs and could reach the run's artifact token, then swap the site artifact (and so the
+unsigned `toolchain.txt`) between upload and deploy. Apply and refresh instead dispatch
+`pages.yml` with the pushed commit; that run executes no package code, guards the commit
+again, and deploys exactly that commit.
+
 Before apply or refresh uses the key, and before Pages deploys, the inline guard checks
-every first-parent commit since `GUARD_BASELINE_SHA` that touched `.github/`, `ci/`,
-`CODEOWNERS` or `toolchain.txt`. Each must be the merge of a pull request into `main`
-that a code owner authored, or approved on the pull request's final head commit. The
-code owners are read from `CODEOWNERS` as it was in the parent commit. The guard
-recomputes `git merge-tree` of the parent and the approved head and requires the
-protected paths of the landed commit to match it, so nothing can be added after the
-approval. Merge protected changes with a merge commit or a squash merge, not a rebase
-merge. The guard also requires the trout pin to be a commit on `petal-labs/trout` `main`
+the history since `GUARD_BASELINE_SHA`, which must be on the first-parent chain of
+`main`. Every first-parent commit after it that has more than one parent, or that changes
+`.github/`, `ci/`, `CODEOWNERS` or `toolchain.txt`, must be the merge of a pull request
+into `main` that a code owner authored, or approved on the pull request's final head
+commit. The code owners are read from `CODEOWNERS` as it was in the parent commit. A
+merge commit must have the approved head as its second parent. The guard recomputes
+`git merge-tree` of the parent and the approved head and requires the protected paths of
+the landed commit to match it, so nothing can be added after the approval. Finally,
+every commit that changes protected paths through any parent (`git rev-list
+--full-history`) must belong to a verified pull request. Merge with a merge commit or a
+squash merge. A rebase merge of a pull request with several commits lands commits that
+have no pull request of their own, and the guard then stops the keyed jobs until an
+operator moves the baseline. The guard also requires the trout pin to be a commit on `petal-labs/trout` `main`
 or a tagged commit. Bot commits never touch protected paths, and the push block refuses
 them.
 
@@ -161,7 +180,8 @@ These settings live in GitHub, not in this repository:
    owners, block force pushes and deletion. Allow GitHub Actions to bypass it, because
    the bots push data commits (`feed/`, `registrations/`, `rejections/`) directly; if
    the ruleset can restrict that bypass to those paths, do so. The guard catches any bot
-   change to protected paths either way.
+   change to protected paths either way. In the repository settings, disable rebase
+   merging (allow merge commits and squash merging only).
 2. Environment `index`: secret `TROUT_INDEX_KEY`, variable `GUARD_BASELINE_SHA`, and the
    deployment branch limited to `main`.
 3. Environment `github-pages` with the deployment branch limited to `main`, and Pages set

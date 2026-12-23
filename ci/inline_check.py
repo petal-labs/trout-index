@@ -2,6 +2,12 @@
 """Checks that the keyed and Pages jobs carry exact copies of the tested scripts and run
 no code from the checked-out tree.
 
+Outside the inline blocks these jobs may only: use the allowlisted actions pinned to a
+full SHA, set `working-directory` to `index` or `trout-src`, and refer to the checked-out
+tree through data paths (`index/feed`, `index/registrations`, `index/toolchain.txt`, and
+the same paths relative to `index`). Running a file from the tree in any way (an
+interpreter with a script argument, `source`, `.`, `./x`, `ci/`, `.github/`) fails.
+
 The apply, refresh and Pages jobs must not execute files from the repository (a token
 push can change `ci/` without review), so they carry the guard and the push logic inline.
 `ci/guard.sh` and `ci/push.sh` are the tested copies. Each inline block sits between
@@ -19,12 +25,24 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = {"GUARD": ROOT / "ci" / "guard.sh", "PUSH": ROOT / "ci" / "push.sh"}
 # workflow file -> {job: blocks that job must carry}
 EXPECTED = {
-    "intake.yml": {"apply": {"GUARD": 1, "PUSH": 1}},
-    "refresh.yml": {"refresh": {"GUARD": 1, "PUSH": 1}},
+    "intake.yml": {"apply": {"GUARD": 1, "PUSH": 1}, "pages": {}},
+    "refresh.yml": {"refresh": {"GUARD": 1, "PUSH": 1}, "pages": {}},
     "pages.yml": {"guard": {"GUARD": 1}, "deploy": {}},
 }
-# Anything that would run tree code in a keyed or Pages job.
-FORBIDDEN = re.compile(r"(?:\bci/|uses:\s*\./|\bsource\b|^\s*\.\s)")
+ALLOWED_ACTIONS = re.compile(
+    r"\s*(?:-\s+)?uses:\s*(?:actions/checkout|actions/download-artifact|actions/upload-pages-artifact"
+    r"|actions/deploy-pages)@[0-9a-f]{40}(?:\s+#.*)?"
+)
+ALLOWED_WORKDIRS = {"index", "trout-src"}
+DATA_PATH = re.compile(r"index/(?:feed|registrations|toolchain\.txt)(?![A-Za-z0-9_.-])")
+FORBIDDEN = [
+    (re.compile(r"(?<![A-Za-z0-9_./-])(?:ci|\.github)/"), "refers to ci/ or .github/"),
+    (re.compile(r"(?<![A-Za-z0-9_$}/-])\.{1,2}/"), "runs a relative path"),
+    (re.compile(r"(?:^|[\s;&|])(?:source|\.)\s+[A-Za-z0-9_./$\"'~-]"), "sources a file"),
+    (re.compile(r"(?:^|[\s;&|(!])(?:bash|sh|zsh|dash|python3?|node|perl|ruby|php)(?:\s+-[A-Za-z]+)*\s+[^\s<>|;&-]"),
+     "runs an interpreter on a file"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])index/"), "refers to a non-data path under index/"),
+]
 
 
 def script_block(name: str) -> list[str]:
@@ -88,6 +106,20 @@ def blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
     return found
 
 
+def strip_blocks(lines: list[str]) -> list[str]:
+    """`lines` without the inline blocks (which are compared with the tested scripts)."""
+    out, inside = [], None
+    for line in lines:
+        m = re.fullmatch(r" *# (BEGIN|END) INLINE ([A-Z]+)", line)
+        if m and m.group(1) == "BEGIN":
+            inside = m.group(2)
+        elif m and inside == m.group(2):
+            inside = None
+        elif inside is None:
+            out.append(line)
+    return out
+
+
 def main() -> int:
     errors = []
     expected_blocks = {name: script_block(name) for name in SCRIPTS}
@@ -109,10 +141,22 @@ def main() -> int:
                     errors.append(f"{workflow} {job}: unknown inline block {name}")
                 elif body != expected_blocks[name]:
                     errors.append(f"{workflow} {job}: inline {name} differs from {SCRIPTS[name].name}")
-            for k, line in enumerate(lines):
-                code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
-                if FORBIDDEN.search(code):
-                    errors.append(f"{workflow} {job}: runs tree code: {line.strip()}")
+            for line in strip_blocks(lines):
+                if line.lstrip().startswith("#"):
+                    continue
+                if re.match(r"\s*(?:-\s+)?uses:", line):
+                    if not ALLOWED_ACTIONS.fullmatch(line):
+                        errors.append(f"{workflow} {job}: action not allowed: {line.strip()}")
+                    continue
+                m = re.match(r"\s*(?:-\s+)?working-directory:\s*(\S+)\s*$", line)
+                if m:
+                    if m.group(1) not in ALLOWED_WORKDIRS:
+                        errors.append(f"{workflow} {job}: working-directory not allowed: {m.group(1)}")
+                    continue
+                code = DATA_PATH.sub("DATA", line)
+                for pattern, why in FORBIDDEN:
+                    if pattern.search(code):
+                        errors.append(f"{workflow} {job}: {why}: {line.strip()}")
     for e in errors:
         print(f"error: {e}", file=sys.stderr)
     if errors:

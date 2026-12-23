@@ -20,15 +20,23 @@
 #   GH_TOKEN            token for `gh api` (read access is enough)
 #
 # What it checks:
-#   1. Every commit on the first-parent chain of GUARD_SHA after the baseline that touches
-#      .github/, ci/, CODEOWNERS or toolchain.txt is the merge_commit_sha of a pull request
-#      merged into GUARD_BRANCH. Its author is a code owner, or a code owner's latest
-#      decisive review is APPROVED on the pull request's head commit and no code owner's
-#      latest review requests changes. Code owners come from CODEOWNERS in the commit's
-#      first parent, so a pull request cannot make its own author a code owner.
-#   2. `git merge-tree --write-tree <parent> <approved head>` gives exactly the protected
+#   1. The baseline is on the first-parent chain of GUARD_SHA.
+#   2. Every commit on that chain after the baseline that has more than one parent, or
+#      that changes .github/, ci/, CODEOWNERS or toolchain.txt against its parent, is the
+#      merge_commit_sha of a pull request merged into GUARD_BRANCH. Its author is a code
+#      owner, or a code owner's latest decisive review is APPROVED on the pull request's
+#      head commit and no code owner's latest review requests changes. Code owners come
+#      from CODEOWNERS in the commit's first parent, so a pull request cannot make its own
+#      author a code owner. A merge commit must have exactly two parents, the second being
+#      the approved head (a merge with swapped parents fails).
+#   3. `git merge-tree --write-tree <parent> <approved head>` gives exactly the protected
 #      paths the commit landed: nothing protected was added outside the reviewed head.
-#   3. toolchain.txt at GUARD_SHA is exactly `trout_commit=<40 hex>` and
+#   4. Every commit after the baseline that changes protected paths against any parent
+#      (`git rev-list --full-history`) is one of the verified commits or a commit of a
+#      verified merged pull request.
+#   Rebase merges are not supported: each rebased commit of a multi-commit pull request
+#   lands without a pull request of its own, so the guard stops the keyed jobs.
+#   5. toolchain.txt at GUARD_SHA is exactly `trout_commit=<40 hex>` and
 #      `cvc5=<x.y.z>`, and the trout commit is on GUARD_TROUT_REPO's main branch or is
 #      the commit of one of its tags (checkout would also resolve commits from forks).
 set -euo pipefail
@@ -60,19 +68,24 @@ fi
 
 guard_range=("$guard_sha")
 if [[ -n "$guard_baseline" ]]; then
-  git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
-    || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+  guard_chain=$(git rev-list --first-parent "$guard_sha") \
+    || guard_fail "cannot list the first-parent history of $guard_sha"
+  grep -qxF -- "$guard_baseline" <<<"$guard_chain" \
+    || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not on the first-parent history of $guard_sha"
   guard_range=("^$guard_baseline" "$guard_sha")
 fi
 
-guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
-  || guard_fail "cannot list the commits that touch protected paths"
+# Commits verified as pull request merges, and the commits of those pull requests.
+guard_verified=""
+guard_covered=""
 
 guard_check_commit() {
   local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
-  local login state commit tree out p want got
+  local login state commit tree out p want got second
   parent=$(git rev-parse --verify --quiet "$c^1") \
     || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+  ! git rev-parse --verify --quiet "$c^3" >/dev/null \
+    || guard_fail "commit $c has more than two parents"
 
   codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
     || guard_fail "CODEOWNERS is missing before commit $c"
@@ -91,7 +104,7 @@ guard_check_commit() {
     [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
     | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
   [[ -n "$pr" ]] \
-    || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+    || guard_fail "commit $c (a merge or a protected change) is not the merge of a pull request into $guard_branch"
 
   number=$(jq -r '.number' <<<"$pr")
   author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
@@ -132,6 +145,13 @@ guard_check_commit() {
     [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
       || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
   fi
+  # A merge commit merges exactly the approved head into the branch.
+  if second=$(git rev-parse --verify --quiet "$c^2"); then
+    [[ "$second" == "$head" ]] \
+      || guard_fail "merge commit $c does not merge the head of pull request #$number as its second parent"
+    guard_covered+=$(git rev-list "^$parent" "$head")$'\n' \
+      || guard_fail "cannot list the commits of pull request #$number"
+  fi
   out=$(git merge-tree --write-tree "$parent" "$head") \
     || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
   tree=${out%%$'\n'*}
@@ -141,16 +161,37 @@ guard_check_commit() {
     [[ "$want" == "$got" ]] \
       || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
   done
+  guard_verified+="$c"$'\n'
   echo "guard: $c is pull request #$number, $approved"
 }
 
+guard_first=$(git rev-list --first-parent --parents "${guard_range[@]}") \
+  || guard_fail "cannot list the first-parent history"
 guard_count=0
-for guard_c in $guard_commits; do
+while read -r guard_c guard_p1 guard_more; do
+  [[ -n "$guard_c" ]] || continue
   [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
-  guard_check_commit "$guard_c" </dev/null
+  if [[ -n "$guard_more" || -z "$guard_p1" ]]; then
+    # A merge, or the root commit (which fails: it has no pull request).
+    guard_check_commit "$guard_c" </dev/null
+  elif ! git diff --quiet "$guard_p1" "$guard_c" -- "${guard_protected[@]}" </dev/null; then
+    guard_check_commit "$guard_c" </dev/null
+  else
+    continue
+  fi
   guard_count=$((guard_count + 1))
+done <<<"$guard_first"
+
+# Every protected change in the whole history after the baseline, through any parent,
+# belongs to a verified commit or to a verified pull request.
+guard_touching=$(git rev-list --full-history "${guard_range[@]}" -- "${guard_protected[@]}") \
+  || guard_fail "cannot list the commits that touch protected paths"
+for guard_c in $guard_touching; do
+  [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+  grep -qxF -- "$guard_c" <<<"$guard_verified$guard_covered" \
+    || guard_fail "commit $guard_c changes protected paths outside a verified pull request"
 done
-echo "guard: $guard_count protected change(s) after the baseline verified"
+echo "guard: $guard_count merge(s) or protected change(s) after the baseline verified"
 
 guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
 guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
