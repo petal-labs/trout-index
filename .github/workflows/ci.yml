@@ -1,4 +1,4 @@
-# Checks for pull requests: the key guard's unit tests, the intake helper's unit tests,
+# Checks for pull requests: the guard, push and intake helper tests, the inline-copy check,
 # actionlint and shellcheck. Needs no secrets.
 name: CI
 
@@ -36,8 +36,16 @@ jobs:
       - name: Guard tests
         run: bash ci/guard_test.sh
 
+      - name: Push helper tests
+        run: bash ci/push_test.sh
+
       - name: Intake helper tests
         run: python3 -I ci/intake_test.py
+
+      # The keyed jobs and Pages run inline copies of ci/guard.sh and ci/push.sh; this
+      # fails unless each copy is byte-identical to the tested script.
+      - name: Inline copies match the tested scripts
+        run: python3 -I ci/inline_check.py
 
       - name: Install actionlint
         run: |

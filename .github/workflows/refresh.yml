@@ -1,7 +1,9 @@
-# Daily metadata refresh: expires stale pending claims, then re-signs feed documents that
-# are within half their lifetime of expiry (`trout registry refresh`), and deploys Pages.
+# Daily metadata refresh: expires stale pending claims (`trout registry expired-claims`),
+# then re-signs feed documents within half their lifetime of expiry (`trout registry
+# refresh`), and deploys Pages when the feed changed or the deployed site is behind main.
 #
-# This is the normal path only. The index key rotation re-sign (refresh with
+# The refresh job holds the index key and runs no code from the checked-out tree. This is
+# the normal path only: the index key rotation re-sign (refresh with
 # --expected-feed-digest) is a manual operator procedure; see PUBLISHING.md.
 name: Refresh
 
@@ -21,7 +23,7 @@ jobs:
     name: Expire stale claims
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     concurrency:
       group: index-apply
       cancel-in-progress: false
@@ -36,15 +38,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Remove claims older than 30 days
-        run: python3 -I index/ci/intake.py expire --index index
+      - name: Check that the registry is initialized
+        run: |
+          if [[ ! -f index/feed/registry.json ]]; then
+            echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
+            exit 1
+          fi
+
+      - name: Build the pinned trout
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+
+      - name: Remove expired claims
+        working-directory: index
+        run: |
+          set -euo pipefail
+          names=$(trout registry expired-claims --feed feed --registrations registrations)
+          jq -e 'type == "array" and all(.[]; type == "string")' <<<"$names" >/dev/null
+          for name in $(jq -r '.[]' <<<"$names"); do
+            if [[ ! "$name" =~ ^[a-z][a-z0-9-]{0,63}$ ]]; then
+              echo "::error::unexpected claim name from trout"
+              exit 1
+            fi
+            git rm --quiet -- "registrations/$name.json"
+            echo "expired registrations/$name.json"
+          done
 
       - name: Commit and push
         working-directory: index
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git add -A -- registrations
           if git diff --cached --quiet; then
             echo "no expired claims"
             exit 0
@@ -52,6 +77,7 @@ jobs:
           bash ci/push.sh --message "registrations: expire stale claims" \
             --allow registrations --rebase-over registrations rejections
 
+  # Runs no code from the checked-out tree: every step is inline below or a pinned action.
   refresh:
     name: Refresh
     needs: expire
@@ -66,8 +92,7 @@ jobs:
       contents: write
       pull-requests: read
     outputs:
-      pushed: ${{ steps.push.outputs.sha != '' }}
-      sha: ${{ steps.push.outputs.sha }}
+      deploy_sha: ${{ steps.deployed.outputs.deploy_sha }}
     steps:
       - name: Check out trout-index
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,43 +102,203 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Guard the workflow files
+      - name: Guard
         working-directory: index
         env:
           GH_TOKEN: ${{ github.token }}
           GUARD_REPO: ${{ github.repository }}
           GUARD_BASELINE_SHA: ${{ vars.GUARD_BASELINE_SHA }}
-        run: bash ci/guard.sh
+        run: |
+          set -euo pipefail
+          # BEGIN INLINE GUARD
+          guard_fail() {
+            echo "::error::guard: $1" >&2
+            exit 1
+          }
 
-      - name: Check that the registry is initialized
+          guard_protected=(.github ci CODEOWNERS toolchain.txt)
+          guard_repo=${GUARD_REPO:-}
+          guard_branch=${GUARD_BRANCH:-main}
+          guard_baseline=${GUARD_BASELINE_SHA:-}
+          guard_trout=${GUARD_TROUT_REPO:-petal-labs/trout}
+
+          [[ "$guard_repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || guard_fail "GUARD_REPO must be owner/repo"
+          [[ "$guard_trout" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || guard_fail "GUARD_TROUT_REPO must be owner/repo"
+          [[ "$guard_branch" =~ ^[A-Za-z0-9._/-]+$ ]] || guard_fail "GUARD_BRANCH is not a valid branch name"
+          if [[ -n "$guard_baseline" && ! "$guard_baseline" =~ ^[0-9a-f]{40}$ ]]; then
+            guard_fail "GUARD_BASELINE_SHA must be a full commit SHA"
+          fi
+
+          guard_sha=$(git rev-parse --verify --quiet "${GUARD_SHA:-HEAD}^{commit}") \
+            || guard_fail "cannot resolve the commit to check"
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+            guard_fail "the checkout is shallow; check out with fetch-depth: 0"
+          fi
+
+          guard_range=("$guard_sha")
+          if [[ -n "$guard_baseline" ]]; then
+            git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
+              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+            guard_range=("^$guard_baseline" "$guard_sha")
+          fi
+
+          guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
+            || guard_fail "cannot list the commits that touch protected paths"
+
+          guard_check_commit() {
+            local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
+            local login state commit tree out p want got
+            parent=$(git rev-parse --verify --quiet "$c^1") \
+              || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+
+            codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
+              || guard_fail "CODEOWNERS is missing before commit $c"
+            owners=$(printf '%s\n' "$codeowners" \
+              | sed -e 's/#.*$//' \
+              | awk '{ for (i = 2; i <= NF; i++) print $i }' \
+              | grep -E '^@[A-Za-z0-9-]+$' \
+              | sed -e 's/^@//' \
+              | tr '[:upper:]' '[:lower:]' \
+              | sort -u) || true
+            [[ -n "$owners" ]] || guard_fail "CODEOWNERS before commit $c names no user"
+
+            pulls=$(gh api "repos/$guard_repo/commits/$c/pulls") \
+              || guard_fail "cannot list the pull requests of commit $c"
+            pr=$(jq -c --arg sha "$c" --arg base "$guard_branch" '
+              [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
+              | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
+            [[ -n "$pr" ]] \
+              || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+
+            number=$(jq -r '.number' <<<"$pr")
+            author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
+            head=$(jq -r '.head.sha // ""' <<<"$pr")
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || guard_fail "the pull request of commit $c has no valid number"
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || guard_fail "pull request #$number has no valid head commit"
+
+            approved=""
+            if [[ "$author" =~ ^[a-z0-9-]+$ ]] && grep -qxF -- "$author" <<<"$owners"; then
+              approved="authored by code owner $author"
+            else
+              reviews=$(gh api --paginate "repos/$guard_repo/pulls/$number/reviews?per_page=100") \
+                || guard_fail "cannot list the reviews of pull request #$number"
+              # The latest decisive review (APPROVED, CHANGES_REQUESTED or DISMISSED) per reviewer.
+              latest=$(jq -s -r '
+                [ .[][]? | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED") ]
+                | sort_by(.submitted_at // "", .id // 0)
+                | reduce .[] as $r ({}; .[($r.user.login // "" | ascii_downcase)] = {state: $r.state, commit: ($r.commit_id // "")})
+                | to_entries[]
+                | "\(.key) \(.value.state) \(.value.commit)"' <<<"$reviews") \
+                || guard_fail "cannot read the reviews of pull request #$number"
+              while read -r login state commit; do
+                [[ "$login" =~ ^[a-z0-9-]+$ ]] || continue
+                grep -qxF -- "$login" <<<"$owners" || continue
+                case "$state" in
+                  CHANGES_REQUESTED) guard_fail "code owner $login requested changes on pull request #$number" ;;
+                  APPROVED) [[ "$commit" != "$head" ]] || approved="approved by code owner $login" ;;
+                esac
+              done <<<"$latest"
+            fi
+            [[ -n "$approved" ]] \
+              || guard_fail "pull request #$number (commit $c) has no code owner approval of its head commit"
+
+            # The landed protected paths must be exactly the merge of the approved head.
+            if ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+              git fetch --quiet --no-tags origin "+refs/pull/$number/head:refs/guard/pr-$number" \
+                || guard_fail "cannot fetch the head of pull request #$number"
+              [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
+                || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
+            fi
+            out=$(git merge-tree --write-tree "$parent" "$head") \
+              || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
+            tree=${out%%$'\n'*}
+            for p in "${guard_protected[@]}"; do
+              want=$(git rev-parse --verify --quiet "$tree:$p" || echo none)
+              got=$(git rev-parse --verify --quiet "$c:$p" || echo none)
+              [[ "$want" == "$got" ]] \
+                || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
+            done
+            echo "guard: $c is pull request #$number, $approved"
+          }
+
+          guard_count=0
+          for guard_c in $guard_commits; do
+            [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+            guard_check_commit "$guard_c" </dev/null
+            guard_count=$((guard_count + 1))
+          done
+          echo "guard: $guard_count protected change(s) after the baseline verified"
+
+          guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
+          guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
+          [[ "$guard_toolchain" =~ $guard_pin_re ]] \
+            || guard_fail "toolchain.txt must be exactly a trout_commit line and a cvc5 line"
+          guard_pin=${BASH_REMATCH[1]}
+          guard_status=$(gh api "repos/$guard_trout/compare/main...$guard_pin" --jq .status 2>/dev/null) || guard_status=""
+          if [[ "$guard_status" == "identical" || "$guard_status" == "behind" ]]; then
+            echo "guard: trout_commit $guard_pin is on $guard_trout main"
+          else
+            guard_tags=$(gh api --paginate "repos/$guard_trout/tags?per_page=100" --jq '.[].commit.sha') \
+              || guard_fail "cannot list the tags of $guard_trout"
+            grep -qxF -- "$guard_pin" <<<"$guard_tags" \
+              || guard_fail "trout_commit $guard_pin is neither on $guard_trout main nor a tagged commit"
+            echo "guard: trout_commit $guard_pin is a tagged commit of $guard_trout"
+          fi
+          # END INLINE GUARD
+
+      - name: Read the toolchain pin
+        id: pin
         run: |
           if [[ ! -f index/feed/registry.json ]]; then
             echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
             exit 1
           fi
+          commit=$(sed -n 's/^trout_commit=//p' index/toolchain.txt)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid toolchain pin"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned trout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: petal-labs/trout
+          ref: ${{ steps.pin.outputs.commit }}
+          path: trout-src
+          persist-credentials: false
 
       - name: Build the pinned trout
-        uses: ./index/.github/actions/build-trout
-        with:
-          toolchain: index/toolchain.txt
-
-      - name: Read the feed generation
-        id: generation
+        working-directory: trout-src
+        env:
+          COMMIT: ${{ steps.pin.outputs.commit }}
         run: |
-          generation=$(trout registry generation --feed index/feed | head -n 1)
-          if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
-            echo "::error::cannot read the feed generation"
+          if [[ -f rust-toolchain.toml || -f rust-toolchain ]]; then
+            rustup toolchain install --profile minimal --no-self-update
+            cargo build --locked --release -p trout-cli
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            cargo +stable build --locked --release -p trout-cli
+          fi
+          install -D -m 0755 target/release/trout "$RUNNER_TEMP/trout-bin/trout"
+          version=$("$RUNNER_TEMP/trout-bin/trout" --version)
+          if [[ "$version" != *"+$COMMIT" ]]; then
+            echo "::error::the trout binary was not built from the pinned commit"
             exit 1
           fi
-          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+          echo "$RUNNER_TEMP/trout-bin" >> "$GITHUB_PATH"
 
       # The only step that holds the index key. No --expected-feed-digest: after an index
       # key rotation this refuses, and the operator runs the documented manual re-sign.
       - name: Refresh the feed
         env:
           TROUT_INDEX_KEY: ${{ secrets.TROUT_INDEX_KEY }}
-          GENERATION: ${{ steps.generation.outputs.generation }}
-        run: trout registry refresh --feed index/feed --expected-generation "$GENERATION"
+        run: |
+          set -euo pipefail
+          generation=$(trout registry generation --feed index/feed)
+          generation=${generation%%$'\n'*}
+          if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
+            echo "::error::cannot read the feed generation"
+            exit 1
+          fi
+          trout registry refresh --feed index/feed --expected-generation "$generation"
 
       - name: Commit and push
         id: push
@@ -121,22 +306,132 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git add -A -- feed
           if git diff --cached --quiet; then
             echo "nothing to refresh"
             exit 0
           fi
-          bash ci/push.sh --message "feed: refresh signatures" \
-            --allow feed --rebase-over registrations rejections
+          push_message="feed: refresh signatures"
+          push_allow=(feed)
+          push_rebase_over=(registrations rejections)
+          push_retries=3
+          # BEGIN INLINE PUSH
+          push_fail() {
+            echo "::error::push: $1" >&2
+            exit 1
+          }
+
+          [[ -n "$push_message" ]] || push_fail "a commit message is required"
+          [[ ${#push_allow[@]} -gt 0 ]] || push_fail "at least one allowed path is required"
+          [[ "$push_retries" =~ ^[0-9]$ ]] || push_fail "retries must be 0-9"
+
+          push_protected=(.github ci CODEOWNERS toolchain.txt)
+
+          # push_under PATH PREFIX...: whether PATH is one of the prefixes or inside one.
+          push_under() {
+            local path=$1 p
+            shift
+            for p in "$@"; do
+              p=${p%/}
+              if [[ "$path" == "$p" || "$path" == "$p/"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          # push_check WHAT ALLOWED...: reads NUL-separated paths on stdin.
+          push_check() {
+            local what=$1 path
+            shift
+            while IFS= read -r -d '' path; do
+              if push_under "$path" "${push_protected[@]}"; then
+                push_fail "$what touches the protected path $path"
+              fi
+              if ! push_under "$path" "$@"; then
+                push_fail "$what touches $path, outside the allowed paths"
+              fi
+            done
+          }
+
+          push_auth=()
+          if [[ -n "${GH_TOKEN:-}" ]]; then
+            push_basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$push_basic"
+            push_auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $push_basic")
+          fi
+          push_ident=(-c "user.name=github-actions[bot]" -c "user.email=41898282+github-actions[bot]@users.noreply.github.com")
+
+          git diff --cached --quiet && push_fail "nothing is staged"
+          git diff --cached --name-only -z --no-renames | push_check "the commit" "${push_allow[@]}"
+          push_status=$(git -c core.quotepath=off status --porcelain -- "${push_allow[@]}")
+          if [[ -n "$push_status" ]] && grep -qv '^[MADR] ' <<<"$push_status"; then
+            push_fail "unstaged changes remain in the allowed paths"
+          fi
+
+          git "${push_ident[@]}" commit --quiet --no-verify -m "$push_message"
+
+          push_attempt=0
+          while true; do
+            if git ${push_auth[@]+"${push_auth[@]}"} push --quiet origin HEAD:refs/heads/main; then
+              break
+            fi
+            if [[ $push_attempt -ge $push_retries ]]; then
+              push_fail "push rejected after $((push_retries + 1)) attempts"
+            fi
+            push_attempt=$((push_attempt + 1))
+            [[ ${#push_rebase_over[@]} -gt 0 ]] || push_fail "push rejected and rebasing is not allowed for this commit"
+            git ${push_auth[@]+"${push_auth[@]}"} fetch --quiet origin main
+            push_base=$(git merge-base HEAD origin/main)
+            git diff --name-only -z --no-renames "$push_base" origin/main \
+              | push_check "a concurrent commit on main" "${push_rebase_over[@]}"
+            if ! git "${push_ident[@]}" rebase --quiet origin/main; then
+              git rebase --abort || true
+              push_fail "rebase onto main conflicts"
+            fi
+            echo "push: rebased onto $(git rev-parse origin/main), retrying ($push_attempt/$push_retries)"
+          done
+
+          push_sha=$(git rev-parse HEAD)
+          echo "push: pushed $push_sha"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "sha=$push_sha" >>"$GITHUB_OUTPUT"
+          fi
+          # END INLINE PUSH
+
+      - name: Decide whether to deploy
+        id: deployed
+        working-directory: index
+        env:
+          PUSHED: ${{ steps.push.outputs.sha }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          if [[ -n "$PUSHED" ]]; then
+            echo "deploy_sha=$PUSHED" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          deployed=$(curl --fail --silent --location --proto '=https' --max-filesize 100 --max-time 30 \
+            "https://petal-labs.github.io/trout-index/deployed-commit.txt" || true)
+          deployed=${deployed%%$'\n'*}
+          if [[ ! "$deployed" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$deployed^{commit}" 2>/dev/null \
+             || ! git diff --quiet "$deployed" "$head" -- feed toolchain.txt; then
+            echo "the deployed site is behind main; redeploying $head"
+            echo "deploy_sha=$head" >> "$GITHUB_OUTPUT"
+          else
+            echo "the deployed site matches main"
+          fi
 
   deploy:
     name: Deploy
     needs: refresh
-    if: always() && needs.refresh.result == 'success' && needs.refresh.outputs.pushed == 'true'
+    if: always() && needs.refresh.result == 'success' && needs.refresh.outputs.deploy_sha != ''
     permissions:
       contents: read
       pages: write
       id-token: write
+      pull-requests: read
     uses: ./.github/workflows/pages.yml
     with:
-      ref: ${{ needs.refresh.outputs.sha }}
+      ref: ${{ needs.refresh.outputs.deploy_sha }}

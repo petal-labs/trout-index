@@ -52,7 +52,7 @@ security reports. The root key holders decide, and act only through a new root:
 
 Owners yank and unyank their own versions through `.trout/yanks.toml` in their
 repository. The registry operator can also yank a version, for example for abuse or a
-policy violation, through a reviewed pull request that adds `yanks/<name>/<version>.json`.
+policy violation, through a reviewed pull request that edits `yanks/<name>.toml`.
 The owner cannot unyank an operator yank. Yanks are reversible and delete nothing. They
 are never used to withdraw a release for security reasons.
 

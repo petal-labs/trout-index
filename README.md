@@ -5,7 +5,8 @@ This repository runs `trout:public`, the public package registry for
 at <https://petal-labs.github.io/trout-index/>. Authors claim a name with an issue form and
 publish by pushing a `v<version>` tag from their own repository. Workflows here re-verify
 every release, re-run its gates, and sign the feed with the index key, which only the
-serialized apply and refresh jobs can use. Clients verify everything against the offline
+serialized apply and refresh jobs can use. Those jobs run no code from this repository's
+tree; see "Operations" in PUBLISHING.md for the guard and the required GitHub settings. Clients verify everything against the offline
 root keys. The protocol is specified in
 [docs/registry-v0.3.md](https://github.com/petal-labs/trout/blob/main/docs/registry-v0.3.md).
 

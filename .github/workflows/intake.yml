@@ -1,18 +1,20 @@
 # Release intake for the Trout public registry.
 #
 #   discover      no secrets, no package code: lists new v* releases of registered
-#                 packages, owner yank requests (.trout/yanks.toml) and operator yanks
-#                 (yanks/), and emits a matrix of candidates.
+#                 packages (batched GraphQL), owner and operator yank requests (validated
+#                 by `trout registry yanks`), and writes the plan as an artifact.
 #   admit-static  per candidate, no secrets: signature, authorization and the static gates
-#                 (no package code runs).
-#   admit-test    per candidate, no secrets: `trout test`, which runs package code. Nothing
-#                 it produces is consumed; apply reads only its job conclusion from the
-#                 jobs API (a quality check, not a security boundary).
-#   apply         environment `index`, serialized: guard, re-download every candidate from
-#                 the publisher's release, re-run static admission without the key, then
-#                 `trout registry apply` in the one step that holds TROUT_INDEX_KEY.
-#   deploy        Pages, from the pushed commit.
-#   report        records rejections and comments on the "Admission failures" issue.
+#                 (no package code runs). The static authority.
+#   admit-test    per candidate, no secrets: `trout test`, which runs package code. Only
+#                 its job and step conclusions are read (a quality check).
+#   apply         environment `index`, serialized. Runs NO code from the checked-out tree:
+#                 inline guard, trout built inline from the pin, the plan checked against
+#                 discover's digest, each candidate's static and test conclusions read from
+#                 the jobs API, files downloaded again from the publisher's release, then
+#                 `trout registry apply` once per change in the one step that holds
+#                 TROUT_INDEX_KEY.
+#   deploy        Pages through pages.yml (guarded again there).
+#   report        records rejections and repeated errors, comments on "Admission failures".
 #
 # No cache is used anywhere: admit-test runs package code on the default branch.
 name: Intake
@@ -37,14 +39,14 @@ jobs:
     name: Discover
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     outputs:
-      plan: ${{ steps.discover.outputs.plan }}
-      matrix: ${{ steps.discover.outputs.matrix }}
-      count: ${{ steps.discover.outputs.count }}
-      yank_count: ${{ steps.discover.outputs.yank_count }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      yank_count: ${{ steps.plan.outputs.yank_count }}
     steps:
       - name: Check out trout-index
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,18 +54,39 @@ jobs:
           path: index
           persist-credentials: false
 
-      - name: Discover releases and yanks
-        id: discover
+      - name: Find new releases and yank files
+        id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I index/ci/intake.py discover --index index
+        run: python3 -I index/ci/intake.py discover-fetch --index index --state "$RUNNER_TEMP/discover"
+
+      # Only when a yank file exists: `trout registry yanks` validates it.
+      - name: Build the pinned trout
+        if: steps.fetch.outputs.need_trout == 'true'
+        uses: ./index/.github/actions/build-trout
+        with:
+          toolchain: index/toolchain.txt
+
+      - name: Write the plan
+        id: plan
+        run: |
+          python3 -I index/ci/intake.py discover-plan --state "$RUNNER_TEMP/discover" \
+            --out "$RUNNER_TEMP/plan/plan.json" --trout "$(command -v trout || true)"
+
+      - name: Upload the plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan/plan.json
+          if-no-files-found: error
+          retention-days: 1
 
   admit-static:
     name: static ${{ matrix.id }}
     needs: discover
     if: needs.discover.outputs.count != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -96,25 +119,34 @@ jobs:
             --name "$NAME" --version "$VERSION" --record-sha256 "$RECORD_SHA256" \
             --dest "$RUNNER_TEMP/candidate"
 
-      - name: Run static admission
+      # Must stay the last step and keep this name: apply reads its conclusion to tell a
+      # static admission failure from an infrastructure failure.
+      - name: Run the static gate
+        timeout-minutes: 90
         env:
           TAG: ${{ matrix.tag }}
           NAME: ${{ matrix.name }}
           VERSION: ${{ matrix.version }}
         run: |
           dir="$RUNNER_TEMP/candidate"
+          # trout escapes what it prints; workflow commands are off while it runs anyway.
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          status=0
           trout registry admit --feed index/feed --registrations index/registrations \
             --record "$dir/$NAME-$VERSION.record.json" \
             --bundle "$dir/$NAME-$VERSION.sigstore.json" \
             --archive "$dir/$NAME-$VERSION.tar" \
-            --tag "$TAG" --gates static
+            --tag "$TAG" --gates static || status=$?
+          echo "::$token::"
+          exit "$status"
 
   admit-test:
     name: test ${{ matrix.id }}
     needs: discover
     if: needs.discover.outputs.count != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -147,21 +179,28 @@ jobs:
             --name "$NAME" --version "$VERSION" --record-sha256 "$RECORD_SHA256" \
             --dest "$RUNNER_TEMP/candidate"
 
-      # Package code runs from here on. This must stay the last step: apply reads this
-      # step's conclusion (by name) to tell a test failure from an infrastructure failure.
+      # Package code runs from here on. Must stay the last step and keep this name: apply
+      # reads its conclusion; a failure or a timeout of this step is a test rejection.
       - name: Run the test gate
+        timeout-minutes: 90
         env:
           TAG: ${{ matrix.tag }}
           NAME: ${{ matrix.name }}
           VERSION: ${{ matrix.version }}
         run: |
           dir="$RUNNER_TEMP/candidate"
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          status=0
           trout registry admit --feed index/feed --registrations index/registrations \
             --record "$dir/$NAME-$VERSION.record.json" \
             --bundle "$dir/$NAME-$VERSION.sigstore.json" \
             --archive "$dir/$NAME-$VERSION.tar" \
-            --tag "$TAG" --gates test
+            --tag "$TAG" --gates test || status=$?
+          echo "::$token::"
+          exit "$status"
 
+  # Runs no code from the checked-out tree: every step is inline below or a pinned action.
   apply:
     name: Apply
     needs: [discover, admit-static, admit-test]
@@ -181,7 +220,7 @@ jobs:
     outputs:
       pushed: ${{ steps.push.outputs.sha != '' }}
       sha: ${{ steps.push.outputs.sha }}
-      results: ${{ steps.prepare.outputs.results }}
+      results: ${{ steps.results.outputs.results }}
     steps:
       - name: Check out trout-index
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -191,74 +230,450 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Guard the workflow files
+      - name: Guard
         working-directory: index
         env:
           GH_TOKEN: ${{ github.token }}
           GUARD_REPO: ${{ github.repository }}
           GUARD_BASELINE_SHA: ${{ vars.GUARD_BASELINE_SHA }}
-        run: bash ci/guard.sh
+        run: |
+          set -euo pipefail
+          # BEGIN INLINE GUARD
+          guard_fail() {
+            echo "::error::guard: $1" >&2
+            exit 1
+          }
 
-      - name: Check that the registry is initialized
+          guard_protected=(.github ci CODEOWNERS toolchain.txt)
+          guard_repo=${GUARD_REPO:-}
+          guard_branch=${GUARD_BRANCH:-main}
+          guard_baseline=${GUARD_BASELINE_SHA:-}
+          guard_trout=${GUARD_TROUT_REPO:-petal-labs/trout}
+
+          [[ "$guard_repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || guard_fail "GUARD_REPO must be owner/repo"
+          [[ "$guard_trout" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || guard_fail "GUARD_TROUT_REPO must be owner/repo"
+          [[ "$guard_branch" =~ ^[A-Za-z0-9._/-]+$ ]] || guard_fail "GUARD_BRANCH is not a valid branch name"
+          if [[ -n "$guard_baseline" && ! "$guard_baseline" =~ ^[0-9a-f]{40}$ ]]; then
+            guard_fail "GUARD_BASELINE_SHA must be a full commit SHA"
+          fi
+
+          guard_sha=$(git rev-parse --verify --quiet "${GUARD_SHA:-HEAD}^{commit}") \
+            || guard_fail "cannot resolve the commit to check"
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+            guard_fail "the checkout is shallow; check out with fetch-depth: 0"
+          fi
+
+          guard_range=("$guard_sha")
+          if [[ -n "$guard_baseline" ]]; then
+            git merge-base --is-ancestor "$guard_baseline" "$guard_sha" 2>/dev/null \
+              || guard_fail "GUARD_BASELINE_SHA $guard_baseline is not an ancestor of $guard_sha"
+            guard_range=("^$guard_baseline" "$guard_sha")
+          fi
+
+          guard_commits=$(git rev-list --first-parent "${guard_range[@]}" -- "${guard_protected[@]}") \
+            || guard_fail "cannot list the commits that touch protected paths"
+
+          guard_check_commit() {
+            local c=$1 parent codeowners owners pulls pr number author head reviews latest approved
+            local login state commit tree out p want got
+            parent=$(git rev-parse --verify --quiet "$c^1") \
+              || guard_fail "protected paths changed in root commit $c, which has no pull request; set GUARD_BASELINE_SHA to approve it"
+
+            codeowners=$(git show "$parent:CODEOWNERS" 2>/dev/null) \
+              || guard_fail "CODEOWNERS is missing before commit $c"
+            owners=$(printf '%s\n' "$codeowners" \
+              | sed -e 's/#.*$//' \
+              | awk '{ for (i = 2; i <= NF; i++) print $i }' \
+              | grep -E '^@[A-Za-z0-9-]+$' \
+              | sed -e 's/^@//' \
+              | tr '[:upper:]' '[:lower:]' \
+              | sort -u) || true
+            [[ -n "$owners" ]] || guard_fail "CODEOWNERS before commit $c names no user"
+
+            pulls=$(gh api "repos/$guard_repo/commits/$c/pulls") \
+              || guard_fail "cannot list the pull requests of commit $c"
+            pr=$(jq -c --arg sha "$c" --arg base "$guard_branch" '
+              [ .[]? | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == $base) ]
+              | first // empty' <<<"$pulls") || guard_fail "cannot read the pull requests of commit $c"
+            [[ -n "$pr" ]] \
+              || guard_fail "protected paths changed in commit $c, which is not the merge of a pull request into $guard_branch"
+
+            number=$(jq -r '.number' <<<"$pr")
+            author=$(jq -r '.user.login // ""' <<<"$pr" | tr '[:upper:]' '[:lower:]')
+            head=$(jq -r '.head.sha // ""' <<<"$pr")
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || guard_fail "the pull request of commit $c has no valid number"
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || guard_fail "pull request #$number has no valid head commit"
+
+            approved=""
+            if [[ "$author" =~ ^[a-z0-9-]+$ ]] && grep -qxF -- "$author" <<<"$owners"; then
+              approved="authored by code owner $author"
+            else
+              reviews=$(gh api --paginate "repos/$guard_repo/pulls/$number/reviews?per_page=100") \
+                || guard_fail "cannot list the reviews of pull request #$number"
+              # The latest decisive review (APPROVED, CHANGES_REQUESTED or DISMISSED) per reviewer.
+              latest=$(jq -s -r '
+                [ .[][]? | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED") ]
+                | sort_by(.submitted_at // "", .id // 0)
+                | reduce .[] as $r ({}; .[($r.user.login // "" | ascii_downcase)] = {state: $r.state, commit: ($r.commit_id // "")})
+                | to_entries[]
+                | "\(.key) \(.value.state) \(.value.commit)"' <<<"$reviews") \
+                || guard_fail "cannot read the reviews of pull request #$number"
+              while read -r login state commit; do
+                [[ "$login" =~ ^[a-z0-9-]+$ ]] || continue
+                grep -qxF -- "$login" <<<"$owners" || continue
+                case "$state" in
+                  CHANGES_REQUESTED) guard_fail "code owner $login requested changes on pull request #$number" ;;
+                  APPROVED) [[ "$commit" != "$head" ]] || approved="approved by code owner $login" ;;
+                esac
+              done <<<"$latest"
+            fi
+            [[ -n "$approved" ]] \
+              || guard_fail "pull request #$number (commit $c) has no code owner approval of its head commit"
+
+            # The landed protected paths must be exactly the merge of the approved head.
+            if ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+              git fetch --quiet --no-tags origin "+refs/pull/$number/head:refs/guard/pr-$number" \
+                || guard_fail "cannot fetch the head of pull request #$number"
+              [[ "$(git rev-parse --verify --quiet "refs/guard/pr-$number^{commit}")" == "$head" ]] \
+                || guard_fail "the head of pull request #$number moved; cannot verify commit $c"
+            fi
+            out=$(git merge-tree --write-tree "$parent" "$head") \
+              || guard_fail "pull request #$number does not merge cleanly onto the parent of $c"
+            tree=${out%%$'\n'*}
+            for p in "${guard_protected[@]}"; do
+              want=$(git rev-parse --verify --quiet "$tree:$p" || echo none)
+              got=$(git rev-parse --verify --quiet "$c:$p" || echo none)
+              [[ "$want" == "$got" ]] \
+                || guard_fail "commit $c changes $p beyond the approved head of pull request #$number"
+            done
+            echo "guard: $c is pull request #$number, $approved"
+          }
+
+          guard_count=0
+          for guard_c in $guard_commits; do
+            [[ "$guard_c" =~ ^[0-9a-f]{40}$ ]] || guard_fail "unexpected commit id from git rev-list"
+            guard_check_commit "$guard_c" </dev/null
+            guard_count=$((guard_count + 1))
+          done
+          echo "guard: $guard_count protected change(s) after the baseline verified"
+
+          guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
+          guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
+          [[ "$guard_toolchain" =~ $guard_pin_re ]] \
+            || guard_fail "toolchain.txt must be exactly a trout_commit line and a cvc5 line"
+          guard_pin=${BASH_REMATCH[1]}
+          guard_status=$(gh api "repos/$guard_trout/compare/main...$guard_pin" --jq .status 2>/dev/null) || guard_status=""
+          if [[ "$guard_status" == "identical" || "$guard_status" == "behind" ]]; then
+            echo "guard: trout_commit $guard_pin is on $guard_trout main"
+          else
+            guard_tags=$(gh api --paginate "repos/$guard_trout/tags?per_page=100" --jq '.[].commit.sha') \
+              || guard_fail "cannot list the tags of $guard_trout"
+            grep -qxF -- "$guard_pin" <<<"$guard_tags" \
+              || guard_fail "trout_commit $guard_pin is neither on $guard_trout main nor a tagged commit"
+            echo "guard: trout_commit $guard_pin is a tagged commit of $guard_trout"
+          fi
+          # END INLINE GUARD
+
+      - name: Read the toolchain pin
+        id: pin
         run: |
           if [[ ! -f index/feed/registry.json ]]; then
             echo "::error::feed/registry.json is missing: the registry is not initialized yet (see README.md)"
             exit 1
           fi
+          commit=$(sed -n 's/^trout_commit=//p' index/toolchain.txt)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid toolchain pin"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned trout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: petal-labs/trout
+          ref: ${{ steps.pin.outputs.commit }}
+          path: trout-src
+          persist-credentials: false
 
       - name: Build the pinned trout
-        uses: ./index/.github/actions/build-trout
-        with:
-          toolchain: index/toolchain.txt
-          cvc5: 'true'
+        working-directory: trout-src
+        env:
+          COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          if [[ -f rust-toolchain.toml || -f rust-toolchain ]]; then
+            rustup toolchain install --profile minimal --no-self-update
+            cargo build --locked --release -p trout-cli
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            cargo +stable build --locked --release -p trout-cli
+          fi
+          install -D -m 0755 target/release/trout "$RUNNER_TEMP/trout-bin/trout"
+          version=$("$RUNNER_TEMP/trout-bin/trout" --version)
+          if [[ "$version" != *"+$COMMIT" ]]; then
+            echo "::error::the trout binary was not built from the pinned commit"
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/trout-bin" >> "$GITHUB_PATH"
 
-      # No key here. Every candidate is downloaded again from the publisher's release and
-      # re-admitted with the static gates; admit-test contributes only its job conclusion.
-      - name: Re-admit the candidates
+      - name: Download the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+
+      # No key here. Static and test results come only from job conclusions; the files are
+      # downloaded again from the publisher's release and checked against the plan.
+      - name: Prepare the changes
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-          PLAN: ${{ needs.discover.outputs.plan }}
+          PLAN_SHA256: ${{ needs.discover.outputs.plan_sha256 }}
         run: |
-          python3 -I index/ci/intake.py prepare --index index \
-            --work "$RUNNER_TEMP/apply" --trout "$(command -v trout)"
+          set -euo pipefail
+          fail() { echo "::error::$1" >&2; exit 1; }
+          plan="$RUNNER_TEMP/plan/plan.json"
+          work="$RUNNER_TEMP/apply"
+          mkdir -p "$work"
+          [[ -f "$plan" && ! -L "$plan" ]] || fail "the plan artifact is missing"
+          [[ $(stat -c %s "$plan") -le 262144 ]] || fail "the plan is too large"
+          [[ "$PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "discover did not report the plan digest"
+          [[ "$(sha256sum "$plan" | cut -d ' ' -f 1)" == "$PLAN_SHA256" ]] \
+            || fail "the plan artifact differs from what discover wrote"
 
-      - name: Read the feed generation
-        id: generation
-        if: steps.prepare.outputs.change_count != '0'
-        run: |
-          generation=$(trout registry generation --feed index/feed | head -n 1)
-          if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
-            echo "::error::cannot read the feed generation"
-            exit 1
-          fi
-          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            > "$work/jobs.raw"
+          jq -s '[.[].jobs[]]' "$work/jobs.raw" > "$work/jobs.json"
+          # passed | failed (the named final step failed, or timed out) | error (anything else)
+          leg() {
+            jq -r --arg n "$1" --arg s "$2" '
+              [.[] | select(.name == $n)] as $m
+              | if ($m | length) != 1 or $m[0].status != "completed" then "error"
+                elif $m[0].conclusion == "success" then "passed"
+                else ([$m[0].steps[]? | select(.name == $s)] as $st
+                  | if ($st | length) == 1 and ($st[0].conclusion == "failure"
+                        or ($st[0].conclusion == "cancelled" and $m[0].conclusion == "failure"))
+                    then "failed" else "error" end)
+                end' "$work/jobs.json"
+          }
 
-      # The only step that holds the index key. It runs the pinned trout and nothing else.
+          : > "$work/results.jsonl"
+          : > "$work/changes.list"
+          count=$(jq '.candidates | length' "$plan")
+          [[ "$count" =~ ^[0-9]+$ && "$count" -le 16 ]] || fail "invalid candidate count"
+          for ((i = 0; i < count; i++)); do
+            c=$(jq -c ".candidates[$i]" "$plan")
+            name=$(jq -r '.name' <<<"$c")
+            version=$(jq -r '.version' <<<"$c")
+            tag=$(jq -r '.tag' <<<"$c")
+            repo=$(jq -r '.repository' <<<"$c")
+            sha=$(jq -r '.record_sha256' <<<"$c")
+            id=$(jq -r '.id' <<<"$c")
+            semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+            [[ "$name" =~ ^[a-z][a-z0-9-]{0,63}$ && "$name" != *- && "$name" != *--* ]] || fail "invalid name in plan"
+            [[ "$version" =~ $semver && "$tag" == "v$version" ]] || fail "invalid version in plan"
+            [[ "$repo" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || fail "invalid repository in plan"
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid record digest in plan"
+            [[ "$id" == "$name@$version $repo $sha" ]] || fail "invalid candidate id in plan"
+
+            static=$(leg "static $id" "Run the static gate")
+            tested=$(leg "test $id" "Run the test gate")
+            outcome=pending
+            if [[ "$static" == failed ]]; then
+              outcome=rejected_static
+            elif [[ "$tested" == failed ]]; then
+              outcome=rejected_test
+            elif [[ "$static" != passed || "$tested" != passed ]]; then
+              outcome=error
+            else
+              dir="$work/c$i"
+              mkdir -p "$dir"
+              for asset in "$name-$version.record.json:1048576" "$name-$version.sigstore.json:1048576" \
+                           "$name-$version.tar:67108864"; do
+                file=${asset%:*}
+                limit=${asset##*:}
+                if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                    --max-filesize "$limit" --max-time 600 --retry 2 -o "$dir/$file" \
+                    "https://github.com/$repo/releases/download/$tag/$file" \
+                  || [[ ! -s "$dir/$file" || $(stat -c %s "$dir/$file") -gt "$limit" ]]; then
+                  outcome=error
+                  break
+                fi
+              done
+              if [[ "$outcome" == pending \
+                    && "$(sha256sum "$dir/$name-$version.record.json" | cut -d ' ' -f 1)" != "$sha" ]]; then
+                outcome=error
+              fi
+              if [[ "$outcome" == pending ]]; then
+                registration=""
+                if [[ -f "index/registrations/$name.json" && ! -L "index/registrations/$name.json" ]]; then
+                  registration=$name
+                fi
+                jq -cnS --arg r "$name-$version.record.json" --arg b "$name-$version.sigstore.json" \
+                  --arg a "$name-$version.tar" --arg t "$tag" --arg reg "$registration" \
+                  '[{kind: "release", record: $r, bundle: $b, archive: $a, tag: $t}
+                    + (if $reg == "" then {} else {registration: $reg} end)]' > "$dir/changes.json"
+                echo "c$i $dir/changes.json" >> "$work/changes.list"
+              fi
+            fi
+            echo "candidate $id: static $static, test $tested, $outcome"
+            jq -cn --arg n "$name" --arg v "$version" --arg t "$tag" --arg r "$repo" --arg s "$sha" \
+              --arg o "$outcome" --arg l "c$i" \
+              '{label: $l, name: $n, version: $v, tag: $t, repository: $r, record_sha256: $s, outcome: $o}' \
+              >> "$work/results.jsonl"
+          done
+
+          count=$(jq '.yanks | length' "$plan")
+          [[ "$count" =~ ^[0-9]+$ && "$count" -le 50 ]] || fail "invalid yank count"
+          for ((j = 0; j < count; j++)); do
+            y=$(jq -c ".yanks[$j]" "$plan")
+            jq -e '(.kind == "yank" and (keys == ["kind","name","reason","version"]) and (.reason | type == "string"))
+                   or (.kind == "unyank" and (keys == ["kind","name","version"]))' <<<"$y" >/dev/null \
+              || fail "invalid yank in plan"
+            name=$(jq -r '.name' <<<"$y")
+            [[ "$name" =~ ^[a-z][a-z0-9-]{0,63}$ ]] || fail "invalid yank name in plan"
+            mkdir -p "$work/y$j"
+            jq -cS '[.]' <<<"$y" > "$work/y$j/changes.json"
+            echo "y$j $work/y$j/changes.json" >> "$work/changes.list"
+          done
+          echo "change_count=$(wc -l < "$work/changes.list" | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      # The only step that holds the index key. It runs the pinned trout and nothing else,
+      # one change at a time, so a change trout refuses does not block the others.
       - name: Apply the changes
         if: steps.prepare.outputs.change_count != '0'
         env:
           TROUT_INDEX_KEY: ${{ secrets.TROUT_INDEX_KEY }}
-          GENERATION: ${{ steps.generation.outputs.generation }}
         run: |
-          trout registry apply --feed index/feed --registrations index/registrations \
-            --changes "$RUNNER_TEMP/apply/changes.json" --expected-generation "$GENERATION"
+          set -euo pipefail
+          : > "$RUNNER_TEMP/apply/status"
+          while read -r label file; do
+            generation=$(trout registry generation --feed index/feed)
+            generation=${generation%%$'\n'*}
+            if [[ ! "$generation" =~ ^[0-9]+$ ]]; then
+              echo "::error::cannot read the feed generation"
+              exit 1
+            fi
+            if trout registry apply --feed index/feed --registrations index/registrations \
+                --changes "$file" --expected-generation "$generation" < /dev/null; then
+              echo "$label applied" >> "$RUNNER_TEMP/apply/status"
+            else
+              echo "::warning::change $label was refused; see the log above"
+              echo "$label failed" >> "$RUNNER_TEMP/apply/status"
+            fi
+          done < "$RUNNER_TEMP/apply/changes.list"
+
+      - name: Collect the results
+        id: results
+        run: |
+          set -euo pipefail
+          status="$RUNNER_TEMP/apply/status"
+          touch "$status"
+          results=$(jq -cs --rawfile st "$status" '
+            ($st | split("\n") | map(select(. != "") | split(" ") | {key: .[0], value: .[1]}) | from_entries) as $s
+            | map(.outcome = (if .outcome == "pending" then
+                                (if $s[.label] == "applied" then "listed" else "error" end)
+                              else .outcome end)
+                  | del(.label))' "$RUNNER_TEMP/apply/results.jsonl")
+          echo "results=$results" >> "$GITHUB_OUTPUT"
+          echo "$results" | jq .
 
       - name: Commit and push
         id: push
-        if: steps.prepare.outputs.change_count != '0'
         working-directory: index
         env:
           GH_TOKEN: ${{ github.token }}
-          GENERATION: ${{ steps.generation.outputs.generation }}
         run: |
+          set -euo pipefail
           git add -A -- feed registrations
           if git diff --cached --quiet; then
             echo "nothing changed"
             exit 0
           fi
-          bash ci/push.sh --message "feed: apply changes (generation $((GENERATION + 1)))" \
-            --allow feed registrations --rebase-over registrations rejections
+          push_message="feed: apply intake changes"
+          push_allow=(feed registrations)
+          push_rebase_over=(registrations rejections)
+          push_retries=3
+          # BEGIN INLINE PUSH
+          push_fail() {
+            echo "::error::push: $1" >&2
+            exit 1
+          }
+
+          [[ -n "$push_message" ]] || push_fail "a commit message is required"
+          [[ ${#push_allow[@]} -gt 0 ]] || push_fail "at least one allowed path is required"
+          [[ "$push_retries" =~ ^[0-9]$ ]] || push_fail "retries must be 0-9"
+
+          push_protected=(.github ci CODEOWNERS toolchain.txt)
+
+          # push_under PATH PREFIX...: whether PATH is one of the prefixes or inside one.
+          push_under() {
+            local path=$1 p
+            shift
+            for p in "$@"; do
+              p=${p%/}
+              if [[ "$path" == "$p" || "$path" == "$p/"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          # push_check WHAT ALLOWED...: reads NUL-separated paths on stdin.
+          push_check() {
+            local what=$1 path
+            shift
+            while IFS= read -r -d '' path; do
+              if push_under "$path" "${push_protected[@]}"; then
+                push_fail "$what touches the protected path $path"
+              fi
+              if ! push_under "$path" "$@"; then
+                push_fail "$what touches $path, outside the allowed paths"
+              fi
+            done
+          }
+
+          push_auth=()
+          if [[ -n "${GH_TOKEN:-}" ]]; then
+            push_basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$push_basic"
+            push_auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $push_basic")
+          fi
+          push_ident=(-c "user.name=github-actions[bot]" -c "user.email=41898282+github-actions[bot]@users.noreply.github.com")
+
+          git diff --cached --quiet && push_fail "nothing is staged"
+          git diff --cached --name-only -z --no-renames | push_check "the commit" "${push_allow[@]}"
+          push_status=$(git -c core.quotepath=off status --porcelain -- "${push_allow[@]}")
+          if [[ -n "$push_status" ]] && grep -qv '^[MADR] ' <<<"$push_status"; then
+            push_fail "unstaged changes remain in the allowed paths"
+          fi
+
+          git "${push_ident[@]}" commit --quiet --no-verify -m "$push_message"
+
+          push_attempt=0
+          while true; do
+            if git ${push_auth[@]+"${push_auth[@]}"} push --quiet origin HEAD:refs/heads/main; then
+              break
+            fi
+            if [[ $push_attempt -ge $push_retries ]]; then
+              push_fail "push rejected after $((push_retries + 1)) attempts"
+            fi
+            push_attempt=$((push_attempt + 1))
+            [[ ${#push_rebase_over[@]} -gt 0 ]] || push_fail "push rejected and rebasing is not allowed for this commit"
+            git ${push_auth[@]+"${push_auth[@]}"} fetch --quiet origin main
+            push_base=$(git merge-base HEAD origin/main)
+            git diff --name-only -z --no-renames "$push_base" origin/main \
+              | push_check "a concurrent commit on main" "${push_rebase_over[@]}"
+            if ! git "${push_ident[@]}" rebase --quiet origin/main; then
+              git rebase --abort || true
+              push_fail "rebase onto main conflicts"
+            fi
+            echo "push: rebased onto $(git rev-parse origin/main), retrying ($push_attempt/$push_retries)"
+          done
+
+          push_sha=$(git rev-parse HEAD)
+          echo "push: pushed $push_sha"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "sha=$push_sha" >>"$GITHUB_OUTPUT"
+          fi
+          # END INLINE PUSH
 
   deploy:
     name: Deploy
@@ -268,6 +683,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      pull-requests: read
     uses: ./.github/workflows/pages.yml
     with:
       ref: ${{ needs.apply.outputs.sha }}
@@ -293,23 +709,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Record rejections
-        id: rejections
+      - name: Record rejections and repeated errors
         env:
           RESULTS: ${{ needs.apply.outputs.results }}
         run: |
-          python3 -I index/ci/intake.py rejections --index index --run-url "$RUN_URL" \
+          python3 -I index/ci/intake.py report --index index --run-url "$RUN_URL" \
             --comment "$RUNNER_TEMP/comment.md"
 
-      - name: Commit the rejection records
-        if: steps.rejections.outputs.rejected != '0'
+      - name: Commit the records
         working-directory: index
         run: |
           git add -A -- rejections
           if git diff --cached --quiet; then
             exit 0
           fi
-          bash ci/push.sh --message "rejections: record admission failures" \
+          bash ci/push.sh --message "rejections: record admission results" \
             --allow rejections --rebase-over feed registrations rejections
 
       - name: Comment on the tracking issue
@@ -317,17 +731,6 @@ jobs:
           APPLY_RESULT: ${{ needs.apply.result }}
         run: |
           comment="$RUNNER_TEMP/comment.md"
-          if [[ "$APPLY_RESULT" != "success" ]]; then
-            {
-              echo "### Apply failed"
-              echo
-              echo "The apply job ended with \`$APPLY_RESULT\`. See the [workflow run]($RUN_URL)."
-            } >> "$comment"
-          fi
-          if [[ ! -s "$comment" ]]; then
-            echo "nothing to report"
-            exit 0
-          fi
           issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --search 'in:title "Admission failures"' --json number,title \
             --jq '[.[] | select(.title == "Admission failures")][0].number // empty')
@@ -336,4 +739,28 @@ jobs:
             cat "$comment"
             exit 1
           fi
-          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$comment"
+          # Report apply failures only when the state changes (failed <-> recovered).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$issue/comments?per_page=100" > "$RUNNER_TEMP/comments.json"
+          last=$(jq -s -r '[.[][] | select(.user.login == "github-actions[bot]") | .body
+                 | select(startswith("### Apply failed") or startswith("### Apply recovered"))
+                 | split("\n")[0]] | last // ""' "$RUNNER_TEMP/comments.json")
+          # Each state change is its own comment, so the first line identifies it.
+          state="$RUNNER_TEMP/state.md"
+          if [[ "$APPLY_RESULT" != "success" && "$last" != "### Apply failed" ]]; then
+            {
+              echo "### Apply failed"
+              echo
+              echo "The apply job ended with \`$APPLY_RESULT\`. Later failures are not reported again until it recovers. See the [workflow run]($RUN_URL)."
+            } > "$state"
+          elif [[ "$APPLY_RESULT" == "success" && "$last" == "### Apply failed" ]]; then
+            {
+              echo "### Apply recovered"
+              echo
+              echo "The apply job succeeded again in this [workflow run]($RUN_URL)."
+            } > "$state"
+          fi
+          for body in "$state" "$comment"; do
+            if [[ -s "$body" ]]; then
+              gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+            fi
+          done

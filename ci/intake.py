@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Intake helpers for the trout-index workflows. Standard library only; run with `python3 -I`.
+"""Intake helpers for the non-keyed trout-index jobs. Standard library only; run with
+`python3 -I`.
+
+The keyed jobs (intake.yml apply, refresh.yml refresh) and the Pages jobs never run this
+file: they run only inline workflow shell and trout built from the pin.
 
 Subcommands:
-  parse-issue   read a registration issue form body (env ISSUE_BODY) and print validated fields
-  sanitize      make text from stdin safe to quote in an issue comment
-  discover      list new releases and yank changes of registered packages (no secrets)
-  fetch         download one release's record, bundle and archive, with size limits
-  prepare       apply job, before the key: check test results, re-download, re-admit
-                (static gates), and write the canonical changes file
-  expire        delete pending claims older than 30 days whose name is not listed
-  rejections    record rejected candidates under rejections/ and write a report comment
+  parse-issue      read a registration issue form body (env ISSUE_BODY), print validated fields
+  pending-claims   count the pending claims of a repository owner
+  sanitize         make text from stdin safe to quote in an issue comment
+  discover-fetch   list new releases and fetch yank files of registered packages
+  discover-plan    turn that state into the plan file and the admission matrix (needs trout
+                   only when there are yank files, which `trout registry yanks` validates)
+  fetch            download one release's record, bundle and archive, with size limits
+  report           record rejections and repeated errors under rejections/, write a comment
 
-Every value that comes from GitHub (issue bodies, release metadata, file contents in a
-publisher's repository) is untrusted: it is validated against strict patterns before it is
-used in a path, a URL, a command line, a workflow output or a comment.
+Every value from GitHub (issue bodies, release metadata, files in a publisher's
+repository) is untrusted: it is checked against strict patterns before it is used in a
+path, a URL, a command line, a workflow output or a comment. Package rules themselves
+(claims, yank files) are decided by trout, never re-implemented here.
 """
 
 from __future__ import annotations
@@ -26,7 +31,6 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 import unicodedata
 import urllib.error
 import urllib.request
@@ -43,10 +47,17 @@ MAX_ARCHIVE = 64 << 20
 MAX_API = 8 << 20
 MAX_YANKS = 64 << 10
 MAX_ISSUE_BODY = 64 << 10
+MAX_PLAN = 256 << 10
 
-MAX_CANDIDATES = 16
-CLAIM_LIFETIME = 30 * 86_400
-MAX_REASON = 200
+MAX_CANDIDATES = 16  # per run
+MAX_PER_PACKAGE = 2  # candidates per package per run
+MAX_RECORD_FETCHES_PER_PACKAGE = 6
+MAX_YANKS_PER_PACKAGE = 20
+MAX_YANKS_PER_RUN = 50
+MAX_ERRORS = 3  # repeated `error` results for the same record bytes before a rejection
+GRAPHQL_BATCH = 25
+RELEASES_PER_REPO = 50
+MAX_TEXT = 1000  # transport bound for yank reasons in the plan (trout validates them)
 
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 OWNER_RE = r"[A-Za-z0-9-]{1,39}"
@@ -62,15 +73,25 @@ IDENTITY_RE = re.compile(
     rf"https://github\.com/({OWNER_RE}/{REPO_NAME_RE})/(\.github/workflows/[A-Za-z0-9._-]+)@refs/tags/v\*"
 )
 TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-LOGIN_RE = re.compile(r"[A-Za-z0-9-]{1,39}")
-RUN_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+(?:/attempts/[0-9]+)?")
+RUN_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+(?:/attempts/[0-9]+)?"
+)
 
-TEST_STEP = "Run the test gate"
-OUTCOMES = {"listed", "already_listed", "rejected_static", "rejected_test", "error", "skipped"}
+# Outcomes the apply job reports per candidate.
+OUTCOMES = {"listed", "rejected_static", "rejected_test", "error"}
+STAGES = {"rejected_static": "static", "rejected_test": "test", "error": "errors"}
 
 
 class Fatal(Exception):
     """A failure that stops the command; the message holds only validated values."""
+
+
+class RateLimited(Exception):
+    """GitHub refused for rate limiting: stop this run, try again in a later one."""
+
+
+class NotFound(Exception):
+    pass
 
 
 def log(level: str, message: str) -> None:
@@ -107,8 +128,16 @@ def sanitize_comment(text: str, limit: int = 1500) -> str:
     return s if len(s) <= limit else s[:limit] + "..."
 
 
+def loads(data: bytes | str) -> object:
+    """json.loads that reports deep nesting (RecursionError) as ValueError."""
+    try:
+        return json.loads(data)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
+
+
 # ---------------------------------------------------------------------------
-# Validation
+# Validation (transport safety only; trout decides the package rules)
 # ---------------------------------------------------------------------------
 
 
@@ -140,17 +169,13 @@ def valid_sha256(value: object) -> bool:
     return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
 
 
-def valid_reason(reason: object) -> bool:
-    """Mirrors `validate_reason` in trout-registry: non-empty, one line, no control,
-    line-separator or bidirectional-override characters, at most 200 characters."""
-    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_REASON:
-        return False
-    for c in reason:
-        if unicodedata.category(c) == "Cc":
-            return False
-        if "\u2028" <= c <= "\u202e" or "\u2066" <= c <= "\u2069":
-            return False
-    return True
+def valid_text(value: object) -> bool:
+    """A single line of bounded length without control characters (for the plan)."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_TEXT
+        and not any(unicodedata.category(c) == "Cc" for c in value)
+    )
 
 
 def parse_time(text: object) -> int:
@@ -164,9 +189,14 @@ def format_time(epoch: int) -> str:
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def candidate_id(name: str, version: str, record_sha256: str) -> str:
-    """Encodes a candidate in a matrix leg name: `<name>@<version>#<16 hex>`."""
-    return f"{name}@{version}#{record_sha256[:16]}"
+def now_epoch(arg: str | None) -> int:
+    return int(arg) if arg else int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+
+def candidate_id(name: str, version: str, repository: str, record_sha256: str) -> str:
+    """A candidate in matrix leg names, binding name, version, repository and record digest:
+    `<name>@<version> <owner>/<repo> <record sha256>`."""
+    return f"{name}@{version} {repository} {record_sha256}"
 
 
 def canonical_json(value: object) -> bytes:
@@ -178,7 +208,7 @@ def canonical_json(value: object) -> bytes:
 
 
 def index_path(name: str) -> str:
-    """The version list path of a package (cargo sparse layout)."""
+    """The version list path of a package (the protocol's cargo sparse layout)."""
     if len(name) == 1:
         prefix = "1"
     elif len(name) == 2:
@@ -216,20 +246,20 @@ class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_HttpsOnlyRedirect())
 
 
-class NotFound(Exception):
-    pass
-
-
-def http_get(url: str, limit: int, *, accept: str | None = None, api: bool = False) -> bytes:
-    """GET `url` and return at most `limit` bytes; larger bodies are an error. The token is
-    sent only to api.github.com and never forwarded on a redirect."""
+def http_request(url: str, limit: int, *, accept: str | None = None, api: bool = False,
+                 body: bytes | None = None) -> bytes:
+    """GET (or POST `body`) and return at most `limit` bytes; larger bodies are an error.
+    The token is sent only to api.github.com and never forwarded on a redirect. A 403 or
+    429 from the API raises RateLimited."""
     if not url.startswith("https://"):
         raise Fatal("refusing a non-HTTPS URL")
     last: Exception | None = None
     for _attempt in range(3):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT})
         if accept:
             req.add_header("Accept", accept)
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
         if api:
             req.add_header("X-GitHub-Api-Version", "2022-11-28")
             token = os.environ.get("GH_TOKEN", "")
@@ -254,7 +284,9 @@ def http_get(url: str, limit: int, *, accept: str | None = None, api: bool = Fal
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 raise NotFound(url) from None
-            if e.code < 500 and e.code != 429:
+            if api and e.code in (403, 429):
+                raise RateLimited(f"HTTP {e.code}") from None
+            if e.code < 500:
                 raise Fatal(f"HTTP {e.code}") from None
             last = e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -262,12 +294,29 @@ def http_get(url: str, limit: int, *, accept: str | None = None, api: bool = Fal
     raise Fatal(f"request failed after retries ({type(last).__name__})")
 
 
-def api_json(path: str) -> object:
-    body = http_get(f"{API}/{path}", MAX_API, accept="application/vnd.github+json", api=True)
+def http_get(url: str, limit: int, **kw) -> bytes:
+    return http_request(url, limit, **kw)
+
+
+def graphql(query: str, variables: dict) -> dict:
+    body = json.dumps({"query": query, "variables": variables}).encode()
+    raw = http_request(f"{API}/graphql", MAX_API, accept="application/json", api=True, body=body)
     try:
-        return json.loads(body)
+        doc = loads(raw)
     except ValueError:
-        raise Fatal("the GitHub API returned invalid JSON") from None
+        raise Fatal("the GraphQL API returned invalid JSON") from None
+    if not isinstance(doc, dict):
+        raise Fatal("the GraphQL API returned no object")
+    for err in doc.get("errors") or []:
+        kind = err.get("type") if isinstance(err, dict) else None
+        if kind == "RATE_LIMITED":
+            raise RateLimited("GraphQL rate limit")
+        if kind != "NOT_FOUND":
+            raise Fatal(f"GraphQL error {sanitize_line(str(kind))}")
+    data = doc.get("data")
+    if not isinstance(data, dict):
+        raise Fatal("the GraphQL API returned no data")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -291,39 +340,48 @@ def current_root(feed: Path) -> dict:
         raise Fatal("feed/root/1.root.json is missing")
     while (feed / "root" / f"{n + 1}.root.json").is_file():
         n += 1
-    return json.loads((feed / "root" / f"{n}.root.json").read_text(encoding="utf-8"))
+    root = loads((feed / "root" / f"{n}.root.json").read_text(encoding="utf-8"))
+    if not isinstance(root, dict):
+        raise Fatal("the current root is not a JSON object")
+    return root
 
 
 def listed_packages(feed: Path) -> dict[str, dict]:
+    """Version lists by name. A malformed list is skipped with a warning."""
     out: dict[str, dict] = {}
     base = feed / "index"
     if not base.is_dir():
         return out
     for path in sorted(base.rglob("*.json")):
         name = path.name[: -len(".json")]
-        if not valid_name(name) or path.relative_to(feed).as_posix() != index_path(name):
-            raise Fatal(f"unexpected file in feed/index: {path.relative_to(feed).as_posix()}")
-        out[name] = json.loads(path.read_text(encoding="utf-8"))
+        rel = path.relative_to(feed).as_posix()
+        if not valid_name(name) or rel != index_path(name):
+            log("warning", "unexpected file in feed/index; skipped")
+            continue
+        try:
+            doc = loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            doc = None
+        if not isinstance(doc, dict):
+            log("warning", f"{name}: version list is unreadable; skipped")
+            continue
+        out[name] = doc
     return out
 
 
 def load_registration(path: Path) -> dict | None:
-    """A pending claim file, or None (with a warning) if it is malformed."""
+    """A pending claim's repository and workflow, or None (with a warning) if the file is
+    not the shape the registration bot writes. trout decides whether it is valid."""
     stem = path.name[: -len(".json")]
     try:
-        reg = json.loads(path.read_text(encoding="utf-8"))
-        ok = (
+        reg = loads(path.read_text(encoding="utf-8"))
+        if (
             isinstance(reg, dict)
-            and set(reg) == {"type", "format", "name", "repository", "workflow", "registered_at"}
-            and reg["type"] == "trout.registration.v1"
-            and reg["format"] == 1
-            and reg["name"] == stem
-            and valid_name(reg["name"])
-            and valid_repository(reg["repository"])
-            and valid_workflow(reg["workflow"])
-        )
-        if ok:
-            parse_time(reg["registered_at"])
+            and reg.get("name") == stem
+            and valid_name(stem)
+            and valid_repository(reg.get("repository"))
+            and valid_workflow(reg.get("workflow"))
+        ):
             return reg
     except (ValueError, OSError):
         pass
@@ -353,7 +411,8 @@ def active_repositories(auths: object, now: int) -> list[str]:
     for a in auths:
         if not isinstance(a, dict) or a.get("kind") != "uri" or a.get("issuer") != GITHUB_ISSUER:
             continue
-        m = IDENTITY_RE.fullmatch(a.get("identity", "") if isinstance(a.get("identity"), str) else "")
+        ident = a.get("identity")
+        m = IDENTITY_RE.fullmatch(ident) if isinstance(ident, str) else None
         if m is None or not valid_repository(m.group(1)):
             continue
         try:
@@ -366,6 +425,22 @@ def active_repositories(auths: object, now: int) -> list[str]:
         if m.group(1) not in repos:
             repos.append(m.group(1))
     return repos
+
+
+def rejection_path(index: Path, name: str, version: str) -> Path:
+    return index / "rejections" / name / f"{version}.json"
+
+
+def errors_path(index: Path, name: str, version: str) -> Path:
+    return index / "rejections" / name / f"{version}.errors.json"
+
+
+def already_rejected(index: Path, name: str, version: str, digest: str) -> bool:
+    try:
+        doc = loads(rejection_path(index, name, version).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and doc.get("record_sha256") == digest
 
 
 # ---------------------------------------------------------------------------
@@ -389,10 +464,10 @@ def download_url(repo: str, tag: str, asset: str) -> str:
     return f"https://github.com/{repo}/releases/download/{tag}/{asset}"
 
 
-def release_assets(release: dict, name: str, version: str) -> dict[str, int] | None:
+def release_assets(assets: object, name: str, version: str) -> dict[str, int] | None:
     """Sizes of the three expected assets, by role, or None if one is missing."""
     by_name: dict[str, int] = {}
-    for a in release.get("assets") or []:
+    for a in assets if isinstance(assets, list) else []:
         if isinstance(a, dict) and isinstance(a.get("name"), str) and isinstance(a.get("size"), int):
             by_name[a["name"]] = a["size"]
     out = {}
@@ -403,240 +478,332 @@ def release_assets(release: dict, name: str, version: str) -> dict[str, int] | N
     return out
 
 
-def parse_yanks(text: str) -> dict[str, str]:
-    """`.trout/yanks.toml`: only `[[yanked]]` tables with exactly `version` and `reason`."""
-    data = tomllib.loads(text)
-    if set(data) - {"yanked"}:
-        raise ValueError("only [[yanked]] tables are allowed")
-    entries = data.get("yanked", [])
-    if not isinstance(entries, list):
-        raise ValueError("`yanked` must be an array of tables")
-    out: dict[str, str] = {}
-    for e in entries:
-        if not isinstance(e, dict) or set(e) != {"version", "reason"}:
-            raise ValueError("each [[yanked]] entry needs exactly `version` and `reason`")
-        if not valid_version(e["version"]) or not valid_reason(e["reason"]):
-            raise ValueError("invalid version or reason")
-        if e["version"] in out:
-            raise ValueError("a version is listed twice")
-        out[e["version"]] = e["reason"]
+REPO_FIELDS = """
+    nameWithOwner
+    isPrivate
+    releases(first: %d, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { tagName isDraft createdAt releaseAssets(first: 20) { nodes { name size } } }
+    }
+    yanks: object(expression: "HEAD:.trout/yanks.toml") {
+      __typename
+      ... on Blob { byteSize isBinary isTruncated text }
+    }
+""" % RELEASES_PER_REPO
+
+
+def fetch_repositories(repos: list[str]) -> dict[str, dict | None]:
+    """Releases and `.trout/yanks.toml` of each repository through batched GraphQL queries
+    (one request per 25 repositories). None marks a missing or private repository."""
+    out: dict[str, dict | None] = {}
+    for start in range(0, len(repos), GRAPHQL_BATCH):
+        batch = repos[start : start + GRAPHQL_BATCH]
+        params, fields, variables = [], [], {}
+        for i, repo in enumerate(batch):
+            owner, name = repo.split("/", 1)
+            params.append(f"$o{i}: String!, $n{i}: String!")
+            fields.append(f"r{i}: repository(owner: $o{i}, name: $n{i}) {{{REPO_FIELDS}}}")
+            variables[f"o{i}"] = owner
+            variables[f"n{i}"] = name
+        query = f"query({', '.join(params)}) {{ {' '.join(fields)} }}"
+        data = graphql(query, variables)
+        for i, repo in enumerate(batch):
+            node = data.get(f"r{i}")
+            if not isinstance(node, dict) or node.get("isPrivate") is not False:
+                out[repo] = None
+            else:
+                out[repo] = node
     return out
 
 
-def operator_yanks(index: Path, name: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    base = index / "yanks" / name
-    if not base.is_dir():
-        return out
-    for path in sorted(base.glob("*.json")):
-        version = path.name[: -len(".json")]
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            doc = None
-        if (
-            not valid_version(version)
-            or not isinstance(doc, dict)
-            or set(doc) != {"reason"}
-            or not valid_reason(doc["reason"])
-        ):
-            raise Fatal(f"yanks/{name}/{version if valid_version(version) else '?'}.json is malformed")
-        out[version] = doc["reason"]
-    return out
+def yank_blob(node: dict) -> tuple[str, str | None]:
+    """(`absent`|`present`|`error`, text) for a repository's `.trout/yanks.toml`."""
+    obj = node.get("yanks")
+    if obj is None:
+        return "absent", None
+    if (
+        not isinstance(obj, dict)
+        or obj.get("__typename") != "Blob"
+        or obj.get("isBinary") is not False
+        or obj.get("isTruncated") is not False
+        or not isinstance(obj.get("byteSize"), int)
+        or obj["byteSize"] > MAX_YANKS
+        or not isinstance(obj.get("text"), str)
+    ):
+        return "error", None
+    return "present", obj["text"]
 
 
 # ---------------------------------------------------------------------------
-# discover
+# discover-fetch: releases, records and yank files (no trout, no secrets)
 # ---------------------------------------------------------------------------
 
 
-def cmd_discover(args: argparse.Namespace) -> None:
+def cmd_discover_fetch(args: argparse.Namespace) -> None:
     index = Path(args.index)
+    state_dir = Path(args.state)
+    state_dir.mkdir(parents=True, exist_ok=False)
     feed = require_feed(index)
-    now = int(args.now) if args.now else int(dt.datetime.now(dt.timezone.utc).timestamp())
+    now = now_epoch(args.now)
     root = current_root(feed)
-    overrides = root.get("owners") or {}
+    overrides = root.get("owners") if isinstance(root.get("owners"), dict) else {}
     listed = listed_packages(feed)
     pending = pending_registrations(index)
 
-    candidates: list[dict] = []
-    yanks: list[dict] = []
+    packages: dict[str, dict] = {}
     for name in sorted(set(listed) | set(pending)):
-        claim = False
         if name in overrides:
             repos = active_repositories(overrides[name], now)
         elif name in listed:
             repos = active_repositories(listed[name].get("owners"), now)
         else:
             repos = [pending[name]["repository"]]
-            claim = True
-        versions = {
-            v["version"]: v
-            for v in (listed.get(name, {}).get("versions") or [])
-            if isinstance(v, dict) and valid_version(v.get("version"))
-        }
-        reachable = []
-        for repo in repos:
-            found = discover_releases(index, name, repo, versions, claim)
-            if found is not None:
-                reachable.append(repo)
-                candidates.extend(found)
-        if name in listed:
-            # Owner yanks are read only from a repository whose releases could be listed:
-            # a missing file there means "no yanks", a missing repository means nothing.
-            yanks.extend(discover_yanks(index, name, repos, reachable, versions))
+        versions = {}
+        for v in listed.get(name, {}).get("versions") or []:
+            if isinstance(v, dict) and valid_version(v.get("version")):
+                versions[v["version"]] = {"yanked": v.get("yanked") is True,
+                                          "yank_reason": v.get("yank_reason")}
+        packages[name] = {"repos": repos, "listed": name in listed, "versions": versions}
 
-    candidates.sort(key=lambda c: (c["name"], c["version"], c["repository"]))
-    if len(candidates) > MAX_CANDIDATES:
-        log("notice", f"{len(candidates)} candidates; admitting the first {MAX_CANDIDATES} in this run")
-        candidates = candidates[:MAX_CANDIDATES]
-    plan = {"candidates": candidates, "yanks": yanks}
-    validate_plan(plan)
-    text = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    write_output("plan", text)
-    write_output("matrix", json.dumps({"include": candidates}, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
-    write_output("count", str(len(candidates)))
-    write_output("yank_count", str(len(yanks)))
-    for c in candidates:
-        print(f"candidate {c['id']} from {c['repository']}")
-    for y in yanks:
-        print(f"{y['kind']} {y['name']} {y['version']}")
-
-
-def discover_releases(index: Path, name: str, repo: str, versions: dict, claim: bool) -> list[dict] | None:
-    """New candidates from `repo`, or None if its releases could not be listed."""
+    all_repos = sorted({r for p in packages.values() for r in p["repos"]})
     try:
-        releases = api_json(f"repos/{repo}/releases?per_page=100")
-    except NotFound:
-        log("warning", f"{name}: repository {repo} is not found or not public")
-        return None
-    except Fatal as e:
-        log("warning", f"{name}: cannot list releases of {repo}: {e}")
-        return None
-    if not isinstance(releases, list):
-        return None
-    out = []
-    for rel in releases:
-        if not isinstance(rel, dict) or rel.get("draft"):
+        nodes = fetch_repositories(all_repos)
+    except RateLimited:
+        raise Fatal("GitHub rate limit reached; stopping this run (the next run retries)") from None
+
+    candidates: list[dict] = []
+    yank_files: dict[str, dict] = {}
+    for name, pkg in packages.items():
+        try:
+            found, yanks = discover_package(index, state_dir, name, pkg, nodes)
+        except RateLimited:
+            raise Fatal("GitHub rate limit reached; stopping this run (the next run retries)") from None
+        except Exception as e:  # noqa: BLE001 - one package never stops the others
+            log("warning", f"{name}: skipped this run ({type(e).__name__})")
             continue
-        tag = rel.get("tag_name")
-        if not isinstance(tag, str) or not tag.startswith("v") or not valid_version(tag[1:]):
-            continue
+        candidates.extend(found)
+        if yanks is not None:
+            yank_files[name] = yanks
+
+    candidates.sort(key=lambda c: (c["created_at"], c["name"], c["version"]))
+    if len(candidates) > MAX_CANDIDATES:
+        log("notice", f"{len(candidates)} candidates; admitting the {MAX_CANDIDATES} oldest in this run")
+        candidates = candidates[:MAX_CANDIDATES]
+    state = {"candidates": candidates, "yanks": yank_files}
+    (state_dir / "state.json").write_bytes(canonical_json(state))
+    need = any(y["owner_file"] or y["operator_file"] for y in yank_files.values())
+    write_output("need_trout", "true" if need else "false")
+
+
+def discover_package(index: Path, state_dir: Path, name: str, pkg: dict, nodes: dict) -> tuple[list[dict], dict | None]:
+    reachable = [r for r in pkg["repos"] if nodes.get(r) is not None]
+    for r in pkg["repos"]:
+        if r not in reachable:
+            log("warning", f"{name}: repository {r} is not found or not public")
+
+    # Releases not yet listed, oldest first, with all three assets.
+    releases: list[tuple[str, str, str, dict]] = []
+    for repo in reachable:
+        rel_nodes = ((nodes[repo].get("releases") or {}).get("nodes")) or []
+        for rel in rel_nodes:
+            if not isinstance(rel, dict) or rel.get("isDraft") is not False:
+                continue
+            tag, created = rel.get("tagName"), rel.get("createdAt")
+            if not isinstance(tag, str) or not tag.startswith("v") or not valid_version(tag[1:]):
+                continue
+            if not isinstance(created, str) or TIME_RE.fullmatch(created) is None:
+                continue
+            if tag[1:] in pkg["versions"]:
+                continue
+            releases.append((created, tag, repo, rel))
+    releases.sort(key=lambda r: (r[0], r[1], r[2]))
+
+    by_version: dict[str, set[str]] = {}
+    for _created, tag, repo, _rel in releases:
+        by_version.setdefault(tag[1:], set()).add(repo)
+    if any(len(repos) > 1 for repos in by_version.values()):
+        log("warning", f"{name}: the same version is released by several repositories; skipped")
+        releases = []
+
+    found: list[dict] = []
+    fetches = 0
+    for created, tag, repo, rel in releases:
+        if len(found) >= MAX_PER_PACKAGE or fetches >= MAX_RECORD_FETCHES_PER_PACKAGE:
+            break
         version = tag[1:]
-        if version in versions:
-            continue
-        sizes = release_assets(rel, name, version)
+        sizes = release_assets(((rel.get("releaseAssets") or {}).get("nodes")), name, version)
         if sizes is None:
             continue
-        too_big = [role for role, size in sizes.items() if size > LIMITS[role] or size <= 0]
-        if too_big:
-            log("warning", f"{name} {version} from {repo}: {', '.join(too_big)} size out of bounds; skipped")
+        bad = [role for role, size in sizes.items() if size > LIMITS[role] or size <= 0]
+        if bad:
+            log("warning", f"{name} {version} from {repo}: {', '.join(bad)} size out of bounds; skipped")
             continue
+        fetches += 1
         try:
             record = http_get(download_url(repo, tag, asset_names(name, version)["record"]), MAX_RECORD)
         except (Fatal, NotFound):
-            log("warning", f"{name} {version} from {repo}: cannot download the record; will retry")
+            log("warning", f"{name} {version} from {repo}: cannot download the record; retried later")
             continue
         digest = hashlib.sha256(record).hexdigest()
         if already_rejected(index, name, version, digest):
             continue
-        out.append(
-            {
-                "id": candidate_id(name, version, digest),
-                "name": name,
-                "version": version,
-                "tag": tag,
-                "repository": repo,
-                "record_sha256": digest,
-                "claim": claim,
-            }
-        )
+        found.append({
+            "id": candidate_id(name, version, repo, digest),
+            "name": name,
+            "version": version,
+            "tag": tag,
+            "repository": repo,
+            "record_sha256": digest,
+            "created_at": created,
+        })
+
+    if not pkg["listed"]:
+        return found, None
+    # Yank files: the operator's yanks/<name>.toml and the owner's .trout/yanks.toml from
+    # the single reachable owner repository. Both are validated by trout later.
+    yanks = {"versions": pkg["versions"], "owner_file": None, "owner_state": "none", "operator_file": None}
+    operator = index / "yanks" / f"{name}.toml"
+    if operator.is_file() and not operator.is_symlink():
+        yanks["operator_file"] = str(operator.resolve())
+    if len(pkg["repos"]) == 1 and reachable == pkg["repos"]:
+        state, text = yank_blob(nodes[reachable[0]])
+        yanks["owner_state"] = state
+        if state == "present":
+            path = state_dir / f"{name}.owner.toml"
+            path.write_text(text, encoding="utf-8")
+            yanks["owner_file"] = str(path)
+        elif state == "error":
+            log("warning", f"{name}: .trout/yanks.toml is unreadable; owner yanks unchanged")
+    elif len(pkg["repos"]) > 1:
+        log("warning", f"{name}: several owner repositories; owner yank requests are ignored")
+    elif pkg["repos"]:
+        log("warning", f"{name}: owner repository unreachable; owner yanks unchanged")
+    return found, yanks
+
+
+# ---------------------------------------------------------------------------
+# discover-plan: yank changes via `trout registry yanks`, the plan file and the matrix
+# ---------------------------------------------------------------------------
+
+
+def trout_yanks(trout: str, path: str) -> dict[str, str] | None:
+    """`trout registry yanks --file PATH` as {version: reason}, or None if trout refuses."""
+    try:
+        proc = subprocess.run([trout, "registry", "yanks", "--file", path],
+                              capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        entries = loads(proc.stdout)
+    except ValueError:
+        return None
+    out: dict[str, str] = {}
+    if not isinstance(entries, list):
+        return None
+    for e in entries:
+        if not isinstance(e, dict) or not valid_version(e.get("version")) or not valid_text(e.get("reason")):
+            return None
+        out[e["version"]] = e["reason"]
     return out
 
 
-def already_rejected(index: Path, name: str, version: str, digest: str) -> bool:
-    path = index / "rejections" / name / f"{version}.json"
-    if not path.is_file():
-        return False
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return False
-    return isinstance(doc, dict) and doc.get("record_sha256") == digest
-
-
-def discover_yanks(index: Path, name: str, repos: list[str], reachable: list[str], versions: dict) -> list[dict]:
-    """Yank changes that bring the version list to the requested state: operator requests
-    under yanks/ plus the owner's `.trout/yanks.toml`. Versions are unyanked only when the
-    owner's file was read successfully from the package's single owner repository; any
-    read or parse failure, an unreachable repository, several owner repositories, or none
-    (a takedown override) leaves existing yanks alone."""
-    wanted = operator_yanks(index, name)
-    owner_read = False
-    if len(repos) == 1 and repos != reachable:
-        log("warning", f"{name}: owner repository unreachable; owner yanks unchanged")
-    elif len(repos) == 1:
-        try:
-            text = http_get(
-                f"{API}/repos/{repos[0]}/contents/.trout/yanks.toml",
-                MAX_YANKS,
-                accept="application/vnd.github.raw+json",
-                api=True,
-            ).decode("utf-8")
-            owner = parse_yanks(text)
+def yank_changes(name: str, y: dict, trout: str | None) -> list[dict]:
+    """Changes that bring the version list to the requested state. Operator requests win
+    and are never unyanked by the owner. Versions are unyanked only when the owner's file
+    was read (or is absent) from the single reachable owner repository."""
+    wanted: dict[str, str] = {}
+    if y["operator_file"]:
+        operator = trout_yanks(trout, y["operator_file"]) if trout else None
+        if operator is None:
+            log("warning", f"{name}: yanks/{name}.toml is invalid; yanks unchanged")
+            return []
+        wanted.update(operator)
+    owner_read = y["owner_state"] == "absent"
+    if y["owner_state"] == "present":
+        owner = trout_yanks(trout, y["owner_file"]) if trout else None
+        if owner is None:
+            log("warning", f"{name}: .trout/yanks.toml is invalid; owner yanks unchanged")
+        else:
             owner_read = True
-        except NotFound:
-            owner = {}
-            owner_read = True
-        except (Fatal, ValueError, UnicodeDecodeError):
-            log("warning", f"{name}: cannot read .trout/yanks.toml from {repos[0]}; owner yanks unchanged")
-            owner = {}
-        for version, reason in owner.items():
-            wanted.setdefault(version, reason)
-    elif len(repos) > 1:
-        log("warning", f"{name}: several owner repositories; owner yank requests are ignored")
+            for version, reason in owner.items():
+                wanted.setdefault(version, reason)
+    versions = y["versions"]
     out = []
     for version, reason in sorted(wanted.items()):
-        if version not in versions:
-            continue
-        current = versions[version]
-        if current.get("yanked") is True and current.get("yank_reason") == reason:
+        current = versions.get(version)
+        if current is None or (current["yanked"] and current["yank_reason"] == reason):
             continue
         out.append({"kind": "yank", "name": name, "version": version, "reason": reason})
     if owner_read:
         for version, current in sorted(versions.items()):
-            if current.get("yanked") is True and version not in wanted:
+            if current["yanked"] and version not in wanted:
                 out.append({"kind": "unyank", "name": name, "version": version})
+    if len(out) > MAX_YANKS_PER_PACKAGE:
+        log("notice", f"{name}: {len(out)} yank changes; applying {MAX_YANKS_PER_PACKAGE} in this run")
+        out = out[:MAX_YANKS_PER_PACKAGE]
     return out
 
 
+def cmd_discover_plan(args: argparse.Namespace) -> None:
+    state = loads(Path(args.state, "state.json").read_bytes())
+    trout = args.trout or None
+    candidates = [{k: c[k] for k in ("id", "name", "version", "tag", "repository", "record_sha256")}
+                  for c in state["candidates"]]
+    yanks: list[dict] = []
+    for name, y in sorted(state["yanks"].items()):
+        try:
+            changes = yank_changes(name, y, trout)
+        except Exception as e:  # noqa: BLE001 - one package never stops the others
+            log("warning", f"{name}: yanks skipped this run ({type(e).__name__})")
+            continue
+        room = MAX_YANKS_PER_RUN - len(yanks)
+        if room <= 0:
+            log("notice", "yank change limit for this run reached; the rest follow in later runs")
+            break
+        yanks.extend(changes[:room])
+    plan = validate_plan({"candidates": candidates, "yanks": yanks})
+    data = canonical_json(plan)
+    if len(data) > MAX_PLAN:
+        raise Fatal("the plan is larger than its size limit")
+    Path(args.out).write_bytes(data)
+    write_output("plan_sha256", hashlib.sha256(data).hexdigest())
+    write_output("count", str(len(candidates)))
+    write_output("yank_count", str(len(yanks)))
+    write_output("matrix", json.dumps({"include": candidates}, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+    for c in candidates:
+        print(f"candidate {c['id']}")
+    for y in yanks:
+        print(f"{y['kind']} {y['name']} {y['version']}")
+
+
 def validate_plan(plan: object) -> dict:
-    """Re-validates a plan, wherever it came from."""
     if not isinstance(plan, dict) or set(plan) != {"candidates", "yanks"}:
         raise Fatal("invalid plan")
     cands, yanks = plan["candidates"], plan["yanks"]
-    if not isinstance(cands, list) or not isinstance(yanks, list) or len(cands) > MAX_CANDIDATES:
+    if (not isinstance(cands, list) or not isinstance(yanks, list)
+            or len(cands) > MAX_CANDIDATES or len(yanks) > MAX_YANKS_PER_RUN):
         raise Fatal("invalid plan")
     seen = set()
     for c in cands:
         ok = (
             isinstance(c, dict)
-            and set(c) == {"id", "name", "version", "tag", "repository", "record_sha256", "claim"}
+            and set(c) == {"id", "name", "version", "tag", "repository", "record_sha256"}
             and valid_name(c["name"])
             and valid_version(c["version"])
             and c["tag"] == f"v{c['version']}"
             and valid_repository(c["repository"])
             and valid_sha256(c["record_sha256"])
-            and isinstance(c["claim"], bool)
-            and c["id"] == candidate_id(c["name"], c["version"], c["record_sha256"])
+            and c["id"] == candidate_id(c["name"], c["version"], c["repository"], c["record_sha256"])
         )
-        if not ok or c["id"] in seen:
+        if not ok or c["id"] in seen or (c["name"], c["version"]) in seen:
             raise Fatal("invalid candidate in plan")
         seen.add(c["id"])
+        seen.add((c["name"], c["version"]))
     for y in yanks:
         ok = isinstance(y, dict) and valid_name(y.get("name")) and valid_version(y.get("version"))
         if ok and y.get("kind") == "yank":
-            ok = set(y) == {"kind", "name", "version", "reason"} and valid_reason(y["reason"])
+            ok = set(y) == {"kind", "name", "version", "reason"} and valid_text(y["reason"])
         elif ok and y.get("kind") == "unyank":
             ok = set(y) == {"kind", "name", "version"}
         else:
@@ -647,7 +814,7 @@ def validate_plan(plan: object) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# fetch
+# fetch (admission legs)
 # ---------------------------------------------------------------------------
 
 
@@ -671,169 +838,21 @@ def fetch_release(repo: str, tag: str, name: str, version: str, record_sha256: s
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
-    paths = fetch_release(args.repository, args.tag, args.name, args.version, args.record_sha256, Path(args.dest))
+    try:
+        paths = fetch_release(args.repository, args.tag, args.name, args.version, args.record_sha256, Path(args.dest))
+    except NotFound:
+        raise Fatal("a release file is missing") from None
     for role, path in paths.items():
         print(f"{role} {path.name} {path.stat().st_size} bytes")
 
 
 # ---------------------------------------------------------------------------
-# prepare (apply job, no key)
-# ---------------------------------------------------------------------------
-
-
-def run_jobs(repo: str, run_id: str) -> list[dict]:
-    if not valid_repository(repo) or not run_id.isdigit():
-        raise Fatal("invalid repository or run id")
-    jobs: list[dict] = []
-    page = 1
-    while True:
-        data = api_json(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}")
-        batch = data.get("jobs") if isinstance(data, dict) else None
-        if not isinstance(batch, list):
-            raise Fatal("the jobs API returned no job list")
-        jobs.extend(j for j in batch if isinstance(j, dict))
-        if len(batch) < 100:
-            return jobs
-        page += 1
-
-
-def test_outcome(jobs: list[dict], cid: str) -> str:
-    """`passed`, `failed` (the test gate step itself failed) or `error` (anything else)."""
-    matches = [j for j in jobs if j.get("name") == f"test {cid}"]
-    if len(matches) != 1 or matches[0].get("status") != "completed":
-        return "error"
-    job = matches[0]
-    if job.get("conclusion") == "success":
-        return "passed"
-    steps = [s for s in job.get("steps") or [] if isinstance(s, dict) and s.get("name") == TEST_STEP]
-    if len(steps) == 1 and steps[0].get("conclusion") == "failure":
-        return "failed"
-    return "error"
-
-
-def admit_static(trout: str, index: Path, files: dict[str, Path], tag: str) -> dict | None:
-    cmd = [
-        trout, "registry", "admit",
-        "--feed", str(index / "feed"),
-        "--registrations", str(index / "registrations"),
-        "--record", str(files["record"]),
-        "--bundle", str(files["bundle"]),
-        "--archive", str(files["archive"]),
-        "--tag", tag,
-        "--gates", "static",
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=3600, check=False)
-    except subprocess.TimeoutExpired:
-        return None
-    sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
-    try:
-        verdict = json.loads(proc.stdout)
-    except ValueError:
-        return None
-    return verdict if isinstance(verdict, dict) else None
-
-
-def cmd_prepare(args: argparse.Namespace) -> None:
-    index = Path(args.index).resolve()
-    require_feed(index)
-    work = Path(args.work).resolve()
-    work.mkdir(parents=True, exist_ok=False)
-    try:
-        plan = validate_plan(json.loads(os.environ.get("PLAN", "")))
-    except ValueError:
-        raise Fatal("PLAN is not valid JSON") from None
-    jobs = run_jobs(os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_RUN_ID", "")) if plan["candidates"] else []
-
-    changes: list[dict] = []
-    results: list[dict] = []
-    for i, c in enumerate(plan["candidates"]):
-        result = {k: c[k] for k in ("name", "version", "tag", "repository", "record_sha256")}
-        results.append(result)
-        outcome = test_outcome(jobs, c["id"])
-        if outcome == "failed":
-            result["outcome"] = "rejected_test"
-            continue
-        if outcome != "passed":
-            result["outcome"] = "error"
-            log("warning", f"{c['id']}: no completed test result; retried in a later run")
-            continue
-        sub = f"c{i}"
-        try:
-            files = fetch_release(c["repository"], c["tag"], c["name"], c["version"], c["record_sha256"], work / sub)
-        except (Fatal, NotFound) as e:
-            result["outcome"] = "error"
-            log("warning", f"{c['id']}: download failed ({e}); retried in a later run")
-            continue
-        verdict = admit_static(args.trout, index, files, c["tag"])
-        status = verdict.get("status") if verdict else None
-        if status in ("admitted", "already_listed") and (
-            verdict.get("name") != c["name"]
-            or verdict.get("version") != c["version"]
-            or verdict.get("record_sha256") != c["record_sha256"]
-        ):
-            status = None
-        if status == "admitted":
-            change = {
-                "kind": "release",
-                "record": f"{sub}/{files['record'].name}",
-                "bundle": f"{sub}/{files['bundle'].name}",
-                "archive": f"{sub}/{files['archive'].name}",
-                "tag": c["tag"],
-            }
-            if (index / "registrations" / f"{c['name']}.json").is_file():
-                change["registration"] = c["name"]
-            changes.append(change)
-            result["outcome"] = "listed"
-        elif status == "already_listed":
-            result["outcome"] = "already_listed"
-        elif status == "rejected":
-            result["outcome"] = "rejected_static"
-        else:
-            result["outcome"] = "error"
-            log("warning", f"{c['id']}: static admission did not produce a verdict; retried in a later run")
-    changes.extend(plan["yanks"])
-
-    (work / "changes.json").write_bytes(canonical_json(changes))
-    (work / "results.json").write_bytes(canonical_json(results))
-    write_output("change_count", str(len(changes)))
-    write_output("results", json.dumps(results, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
-    for r in results:
-        print(f"{r['name']} {r['version']}: {r['outcome']}")
-
-
-# ---------------------------------------------------------------------------
-# expire
-# ---------------------------------------------------------------------------
-
-
-def cmd_expire(args: argparse.Namespace) -> None:
-    index = Path(args.index)
-    feed = require_feed(index)
-    now = int(args.now) if args.now else int(dt.datetime.now(dt.timezone.utc).timestamp())
-    base = index / "registrations"
-    if not base.is_dir():
-        return
-    for path in sorted(base.glob("*.json")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        reg = load_registration(path)
-        if reg is None:
-            continue
-        if (feed / index_path(reg["name"])).exists():
-            continue
-        if now - parse_time(reg["registered_at"]) >= CLAIM_LIFETIME:
-            path.unlink()
-            print(f"expired registrations/{reg['name']}.json")
-
-
-# ---------------------------------------------------------------------------
-# rejections and report
+# report: rejections, repeated errors, comment
 # ---------------------------------------------------------------------------
 
 
 def validate_results(results: object) -> list[dict]:
-    if not isinstance(results, list):
+    if not isinstance(results, list) or len(results) > MAX_CANDIDATES:
         raise Fatal("invalid results")
     for r in results:
         ok = (
@@ -851,37 +870,60 @@ def validate_results(results: object) -> list[dict]:
     return results
 
 
-def cmd_rejections(args: argparse.Namespace) -> None:
+def cmd_report(args: argparse.Namespace) -> None:
     index = Path(args.index)
     run_url = args.run_url
     if RUN_URL_RE.fullmatch(run_url) is None:
         raise Fatal("invalid run URL")
     try:
-        results = validate_results(json.loads(os.environ.get("RESULTS", "") or "[]"))
+        results = validate_results(loads(os.environ.get("RESULTS", "") or "[]"))
     except ValueError:
         raise Fatal("RESULTS is not valid JSON") from None
-    now = format_time(int(args.now) if args.now else int(dt.datetime.now(dt.timezone.utc).timestamp()))
-    rejected = [r for r in results if r["outcome"] in ("rejected_static", "rejected_test")]
+    when = format_time(now_epoch(args.now))
     lines = []
-    for r in rejected:
+    for r in results:
+        stage = None
+        errors_file = errors_path(index, r["name"], r["version"])
+        if r["outcome"] == "listed":
+            errors_file.unlink(missing_ok=True)
+            continue
+        if r["outcome"] == "error":
+            count = 1
+            try:
+                doc = loads(errors_file.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("record_sha256") == r["record_sha256"] \
+                        and isinstance(doc.get("errors"), int):
+                    count = doc["errors"] + 1
+            except (OSError, ValueError):
+                pass
+            if count < MAX_ERRORS:
+                errors_file.parent.mkdir(parents=True, exist_ok=True)
+                errors_file.write_bytes(canonical_json({"record_sha256": r["record_sha256"], "errors": count}))
+                continue
+        stage = STAGES[r["outcome"]]
+        errors_file.unlink(missing_ok=True)
         doc = {
             "name": r["name"],
             "version": r["version"],
             "tag": r["tag"],
             "repository": r["repository"],
             "record_sha256": r["record_sha256"],
-            "stage": "test" if r["outcome"] == "rejected_test" else "static",
-            "rejected_at": now,
+            "stage": stage,
+            "rejected_at": when,
             "run_url": run_url,
         }
-        path = index / "rejections" / r["name"] / f"{r['version']}.json"
+        path = rejection_path(index, r["name"], r["version"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(canonical_json(doc))
         owner = r["repository"].split("/")[0]
-        stage = "tests (`trout test`)" if doc["stage"] == "test" else "static admission (signature, authorization, fmt, check, verify, record comparison)"
+        what = {
+            "static": "static admission (signature, authorization, fmt, check, verify, record comparison)",
+            "test": "tests (`trout test`)",
+            "errors": f"admission {MAX_ERRORS} times without a result (downloads, runner or apply errors)",
+        }[stage]
         lines.append(
             f"- @{owner}: `{r['name']}` `{r['version']}` from `{r['repository']}` (tag `{r['tag']}`, "
-            f"record `sha256:{r['record_sha256'][:16]}…`) failed {stage}."
+            f"record `sha256:{r['record_sha256'][:16]}…`) failed {what}."
         )
     body = ""
     if lines:
@@ -893,11 +935,11 @@ def cmd_rejections(args: argparse.Namespace) -> None:
             "problem. See PUBLISHING.md.\n"
         )
     Path(args.comment).write_text(body, encoding="utf-8")
-    write_output("rejected", str(len(rejected)))
+    write_output("rejected", str(len(lines)))
 
 
 # ---------------------------------------------------------------------------
-# parse-issue and sanitize
+# parse-issue, pending-claims, sanitize
 # ---------------------------------------------------------------------------
 
 ISSUE_FIELDS = {"Package name": "name", "Repository": "repository", "Workflow file": "workflow"}
@@ -959,6 +1001,16 @@ def cmd_parse_issue(_args: argparse.Namespace) -> None:
         write_output(key, value)
 
 
+def cmd_pending_claims(args: argparse.Namespace) -> None:
+    """Prints how many pending claims name a repository of `--owner` (case-insensitive)."""
+    owner = args.owner.lower()
+    count = sum(
+        1 for reg in pending_registrations(Path(args.index)).values()
+        if reg["repository"].split("/")[0].lower() == owner
+    )
+    print(count)
+
+
 def cmd_sanitize(_args: argparse.Namespace) -> None:
     sys.stdout.write(sanitize_comment(sys.stdin.read()))
 
@@ -970,36 +1022,37 @@ def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="intake.py")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("discover")
+    d = sub.add_parser("discover-fetch")
     d.add_argument("--index", required=True)
+    d.add_argument("--state", required=True)
     d.add_argument("--now")
-    d.set_defaults(func=cmd_discover)
+    d.set_defaults(func=cmd_discover_fetch)
+
+    dp = sub.add_parser("discover-plan")
+    dp.add_argument("--state", required=True)
+    dp.add_argument("--out", required=True)
+    dp.add_argument("--trout", default="")
+    dp.set_defaults(func=cmd_discover_plan)
 
     f = sub.add_parser("fetch")
     for flag in ("--repository", "--tag", "--name", "--version", "--record-sha256", "--dest"):
         f.add_argument(flag, required=True)
     f.set_defaults(func=cmd_fetch)
 
-    pr = sub.add_parser("prepare")
-    pr.add_argument("--index", required=True)
-    pr.add_argument("--work", required=True)
-    pr.add_argument("--trout", required=True)
-    pr.set_defaults(func=cmd_prepare)
-
-    e = sub.add_parser("expire")
-    e.add_argument("--index", required=True)
-    e.add_argument("--now")
-    e.set_defaults(func=cmd_expire)
-
-    r = sub.add_parser("rejections")
+    r = sub.add_parser("report")
     r.add_argument("--index", required=True)
     r.add_argument("--run-url", required=True)
     r.add_argument("--comment", required=True)
     r.add_argument("--now")
-    r.set_defaults(func=cmd_rejections)
+    r.set_defaults(func=cmd_report)
 
     pi = sub.add_parser("parse-issue")
     pi.set_defaults(func=cmd_parse_issue)
+
+    pc = sub.add_parser("pending-claims")
+    pc.add_argument("--index", required=True)
+    pc.add_argument("--owner", required=True)
+    pc.set_defaults(func=cmd_pending_claims)
 
     s = sub.add_parser("sanitize")
     s.set_defaults(func=cmd_sanitize)
