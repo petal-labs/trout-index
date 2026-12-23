@@ -134,12 +134,38 @@ def sanitize_comment(text: str, limit: int = 1500) -> str:
     return s if len(s) <= limit else s[:limit] + "..."
 
 
+# Deepest array/object nesting accepted from any JSON input. Nothing intake reads comes
+# close; the cap keeps later recursive walks safe whatever the parser allows.
+MAX_JSON_DEPTH = 64
+
+
+def json_depth(value: object) -> int:
+    """Nesting depth of a parsed JSON value (scalars are 0), computed without recursion."""
+    deepest = 0
+    stack = [(value, 0)]
+    while stack:
+        v, d = stack.pop()
+        if isinstance(v, dict):
+            v = list(v.values())
+        if isinstance(v, list):
+            d += 1
+            deepest = max(deepest, d)
+            stack.extend((c, d) for c in v)
+    return deepest
+
+
 def loads(data: bytes | str) -> object:
-    """json.loads that reports deep nesting (RecursionError) as ValueError."""
+    """json.loads that reports nesting deeper than MAX_JSON_DEPTH as ValueError.
+
+    Older parsers raise RecursionError on very deep input; newer ones may not, so the
+    depth is also checked explicitly."""
     try:
-        return json.loads(data)
+        value = json.loads(data)
     except RecursionError:
         raise ValueError("JSON nested too deeply") from None
+    if json_depth(value) > MAX_JSON_DEPTH:
+        raise ValueError("JSON nested too deeply")
+    return value
 
 
 # ---------------------------------------------------------------------------

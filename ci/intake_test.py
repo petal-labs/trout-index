@@ -93,6 +93,15 @@ class Validation(unittest.TestCase):
     def test_deep_json_is_a_value_error(self):
         with self.assertRaises(ValueError):
             intake.loads("[" * 100_000 + "]" * 100_000)
+        # Just past the cap is refused even where the parser itself would accept it.
+        depth = intake.MAX_JSON_DEPTH + 1
+        with self.assertRaises(ValueError):
+            intake.loads("[" * depth + "]" * depth)
+        with self.assertRaises(ValueError):
+            intake.loads('{"a":' * depth + "1" + "}" * depth)
+        ok = intake.MAX_JSON_DEPTH
+        self.assertEqual(intake.json_depth(intake.loads("[" * ok + "]" * ok)), ok)
+        self.assertEqual(intake.json_depth(intake.loads('{"a": [1, {"b": 2}]}')), 3)
 
     def test_index_path(self):
         self.assertEqual(intake.index_path("a"), "index/1/a.json")
