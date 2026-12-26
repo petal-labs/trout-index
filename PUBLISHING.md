@@ -217,7 +217,7 @@ These settings live in GitHub, not in this repository:
 
 ### Toolchain pin
 
-`toolchain.txt` holds exactly two lines, `trout_commit=<40 hex>` and `cvc5=<x.y.z>`. Pages
+`toolchain.txt` holds exactly one line, `trout_commit=<40 hex>`. Pages
 publishes a copy at `/toolchain.txt`, and package workflows read that copy. Change the pin
 through a pull request, to a commit on `petal-labs/trout` `main` or a tagged commit; the
 guard refuses any other pin. Merging it deploys Pages. Records built with the old pin are then

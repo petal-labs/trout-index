@@ -36,8 +36,8 @@
 #      verified merged pull request.
 #   Rebase merges are not supported: each rebased commit of a multi-commit pull request
 #   lands without a pull request of its own, so the guard stops the keyed jobs.
-#   5. toolchain.txt at GUARD_SHA is exactly `trout_commit=<40 hex>` and
-#      `cvc5=<x.y.z>`, and the trout commit is on GUARD_TROUT_REPO's main branch or is
+#   5. toolchain.txt at GUARD_SHA is exactly one line, `trout_commit=<40 hex>`,
+#      and the trout commit is on GUARD_TROUT_REPO's main branch or is
 #      the commit of one of its tags (checkout would also resolve commits from forks).
 set -euo pipefail
 
@@ -194,9 +194,9 @@ done
 echo "guard: $guard_count merge(s) or protected change(s) after the baseline verified"
 
 guard_toolchain=$(git show "$guard_sha:toolchain.txt" 2>/dev/null) || guard_fail "toolchain.txt is missing"
-guard_pin_re=$'^trout_commit=([0-9a-f]{40})\ncvc5=([0-9]+\\.[0-9]+\\.[0-9]+)$'
+guard_pin_re=$'^trout_commit=([0-9a-f]{40})$'
 [[ "$guard_toolchain" =~ $guard_pin_re ]] \
-  || guard_fail "toolchain.txt must be exactly a trout_commit line and a cvc5 line"
+  || guard_fail "toolchain.txt must be exactly one trout_commit line"
 guard_pin=${BASH_REMATCH[1]}
 guard_status=$(gh api "repos/$guard_trout/compare/main...$guard_pin" --jq .status 2>/dev/null) || guard_status=""
 if [[ "$guard_status" == "identical" || "$guard_status" == "behind" ]]; then
