@@ -63,7 +63,7 @@ new_repo() {
   mkdir -p "$dir/.github/workflows" "$dir/ci" "$dir/feed"
   printf '* @Owner\n' >"$dir/CODEOWNERS"
   printf 'name: x\n' >"$dir/.github/workflows/x.yml"
-  printf 'trout_commit=%s\ncvc5=1.3.2\n' "$PIN" >"$dir/toolchain.txt"
+  printf 'trout_commit=%s\n' "$PIN" >"$dir/toolchain.txt"
   printf 'echo\n' >"$dir/ci/x.sh"
   git -C "$dir" add -A
   git -C "$dir" commit -q -m root
@@ -165,7 +165,7 @@ reviews_for 8 <<EOF
 Owner APPROVED $HEAD_SHA 2026-12-01T00:00:00Z
 EOF
 pr_squash "$repo_dir" ci/x.sh
-printf 'trout_commit=%s\ncvc5=1.3.2\n' "$PIN" >"$repo_dir/toolchain.txt"
+printf 'trout_commit=%s\n' "$PIN" >"$repo_dir/toolchain.txt"
 git -C "$repo_dir" commit -q -am "fix toolchain"
 expect fail "direct follow-up commit to toolchain.txt" "$repo_dir"
 start approved2
@@ -347,8 +347,8 @@ echo '[{"name":"v0.3.0","commit":{"sha":"'"$PIN"'"}}]' | fixture "repos/petal-la
 expect pass "pin is a tagged commit" "$repo_dir"
 start pin-format
 git -C "$repo_dir" checkout -q -b topic
-printf 'trout_commit=%s\ncvc5=1.3.2\nextra=1\n' "$PIN" >"$repo_dir/toolchain.txt"
-git -C "$repo_dir" commit -q -am "extra line"
+printf 'trout_commit=%s\ncvc5=1.3.2\n' "$PIN" >"$repo_dir/toolchain.txt"
+git -C "$repo_dir" commit -q -am "old cvc5 line"
 HEAD_SHA=$(git -C "$repo_dir" rev-parse HEAD)
 git -C "$repo_dir" checkout -q main
 git -C "$repo_dir" merge -q --squash "$HEAD_SHA" >/dev/null
